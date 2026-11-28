@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 
 use creche_wire::MAX_RECORD_LEN;
 use creche_wire::policy::{
-    Action, MAX_RULES, Matcher, Mode, Policy, PolicyFlags, Rule, Target, encode_policy, encode_rule,
+    Action, MAX_PREFIX_LENGTHS, MAX_RULES, Matcher, Mode, Policy, PolicyFlags, Rule, Target,
+    encode_policy, encode_rule,
 };
 use miniserde::{Deserialize, json};
 use sha2::{Digest as _, Sha256};
@@ -139,6 +140,28 @@ fn invalid<T>(why: impl Into<String>) -> Result<T, Invalid> {
 ///
 /// When the text is not a valid policy: see the module for its shape.
 pub fn parse(text: &str) -> Result<(Select, Encoded), Invalid> {
+    // An unknown key, a misspelled selector above all, would silently widen
+    // what the policy selects or matches.
+    let value: json::Value = json::from_str(text).or_else(|_| invalid("not a policy document"))?;
+    known_keys(
+        &value,
+        &["select", "scope", "default", "mode", "rules"],
+        "the document",
+    )?;
+    if let json::Value::Object(top) = &value {
+        if let Some(select) = top.get("select") {
+            known_keys(select, &["namespace", "pod", "sandbox"], "select")?;
+        }
+        if let Some(json::Value::Array(rules)) = top.get("rules") {
+            for (i, r) in rules.iter().enumerate() {
+                known_keys(
+                    r,
+                    &["action", "exec", "open", "connect", "ports"],
+                    &format!("rule {i}"),
+                )?;
+            }
+        }
+    }
     let file: File = json::from_str(text).or_else(|_| invalid("not a policy document"))?;
     let select = Select {
         namespace: file.select.namespace,
@@ -155,11 +178,26 @@ pub fn parse(text: &str) -> Result<(Select, Encoded), Invalid> {
     };
     let mode = match file.mode.as_str() {
         "audit" => Mode::Audit,
-        "enforce" => Mode::Enforce,
-        other => return invalid(format!("mode {other:?} is not audit or enforce")),
+        // The observer refuses it until a policy can be replaced atomically.
+        "enforce" => return invalid("mode enforce is not supported yet"),
+        other => return invalid(format!("mode {other:?} is not audit")),
     };
     if file.rules.len() > MAX_RULES as usize {
         return invalid(format!("more than {MAX_RULES} rules"));
+    }
+    let mut prefix_lens: Vec<usize> = file
+        .rules
+        .iter()
+        .filter_map(|r| r.exec.as_ref().or(r.open.as_ref()))
+        .filter(|p| p.ends_with('/'))
+        .map(String::len)
+        .collect();
+    prefix_lens.sort_unstable();
+    prefix_lens.dedup();
+    if prefix_lens.len() > MAX_PREFIX_LENGTHS {
+        return invalid(format!(
+            "prefix rules of more than {MAX_PREFIX_LENGTHS} different lengths"
+        ));
     }
     let mut records = Vec::new();
     let mut out = [0; MAX_RECORD_LEN];
@@ -181,6 +219,17 @@ pub fn parse(text: &str) -> Result<(Select, Encoded), Invalid> {
     records.extend_from_slice(out.get(..len).unwrap_or_default());
     let digest = Sha256::digest(&records).into();
     Ok((select, Encoded { records, digest }))
+}
+
+/// Whether `value` is an object holding only keys in `allowed`.
+fn known_keys(value: &json::Value, allowed: &[&str], what: &str) -> Result<(), Invalid> {
+    let json::Value::Object(object) = value else {
+        return invalid(format!("{what} is not an object"));
+    };
+    match object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(key) => invalid(format!("{what} has an unknown key {key:?}")),
+        None => Ok(()),
+    }
 }
 
 fn rule(r: &FileRule) -> Result<Rule<'_>, Invalid> {
@@ -271,11 +320,18 @@ impl Policies {
                     .flatten()
                     .map(|e| e.path())
                     .filter(|p| p.extension().is_some_and(|x| x == "json"))
-                    .take(MAX_FILES)
                     .collect()
             },
         );
         names.sort();
+        if names.len() > MAX_FILES {
+            eprintln!(
+                "creche-sink: {} policy files past the first {MAX_FILES} in {} not read",
+                names.len() - MAX_FILES,
+                dir.display()
+            );
+            names.truncate(MAX_FILES);
+        }
         let loaded = names
             .into_iter()
             .filter_map(|name| match read(&name) {
@@ -317,6 +373,11 @@ fn trusted(dir: &Path) -> Result<(), Invalid> {
     // through links. Its owner and mode are what is checked.
     // nosemgrep: host-follows-a-path
     let meta = fs::metadata(dir).or_else(|e| invalid(e.to_string()))?;
+    writable_only_by_us(&meta)
+}
+
+/// Whether only root or the sink's own user can write what `meta` describes.
+fn writable_only_by_us(meta: &fs::Metadata) -> Result<(), Invalid> {
     let me = rustix::process::geteuid().as_raw();
     if meta.uid() != 0 && meta.uid() != me {
         return invalid(format!("owned by uid {}", meta.uid()));
@@ -332,6 +393,9 @@ fn read(name: &Path) -> Result<(Select, Encoded), Invalid> {
     // root or the sink's user can write, and a ConfigMap's files are links.
     // nosemgrep: host-follows-a-path
     let file = fs::File::open(name).or_else(|e| invalid(e.to_string()))?;
+    // The file as opened, a link followed: whoever can write it chooses
+    // policies too.
+    writable_only_by_us(&file.metadata().or_else(|e| invalid(e.to_string()))?)?;
     let mut text = String::new();
     file.take(MAX_FILE_LEN + 1)
         .read_to_string(&mut text)
@@ -470,7 +534,8 @@ mod tests {
             let got = with(from, to);
             assert!(got.starts_with(why), "{from} -> {to}: {got}");
         }
-        assert_eq!(parse("[]").unwrap_err().0, "not a policy document");
+        assert_eq!(parse("[]").unwrap_err().0, "the document is not an object");
+        assert_eq!(parse("{").unwrap_err().0, "not a policy document");
         let ports_on_exec = EXAMPLE.replacen(
             r#""exec": "/usr/bin/""#,
             r#""exec": "/usr/bin/", "ports": [1]"#,
@@ -580,6 +645,87 @@ mod tests {
         }
         // Root's directories are trusted too.
         assert_eq!(trusted(Path::new("/")), Ok(()));
+    }
+
+    #[test]
+    fn unknown_keys_enforce_mode_and_too_many_prefix_lengths_are_refused() {
+        for (from, to, why) in [
+            (
+                r#""namespace": "agents""#,
+                r#""namspace": "agents""#,
+                "select has an unknown key",
+            ),
+            (
+                r#""ports": [1, 65535]"#,
+                r#""port": [1, 65535]"#,
+                "rule 2 has an unknown key",
+            ),
+            (
+                r#""mode": "audit""#,
+                r#""mode": "audit", "extra": 1"#,
+                "the document has an unknown key",
+            ),
+            (
+                r#""mode": "audit""#,
+                r#""mode": "enforce""#,
+                "mode enforce is not supported",
+            ),
+        ] {
+            let got = parse(&EXAMPLE.replacen(from, to, 1)).unwrap_err().0;
+            assert!(got.starts_with(why), "{from} -> {to}: {got}");
+        }
+        let dirs = |n: usize| -> String {
+            let rules: Vec<String> = (1..=n)
+                .map(|i| format!(r#"{{"action": "deny", "open": "/{}/"}}"#, "a".repeat(i)))
+                .collect();
+            format!(
+                r#"{{"select": {{"sandbox": "sb"}}, "scope": "/", "default": "allow",
+                    "mode": "audit", "rules": [{}]}}"#,
+                rules.join(",")
+            )
+        };
+        assert!(parse(&dirs(MAX_PREFIX_LENGTHS)).is_ok());
+        assert!(
+            parse(&dirs(MAX_PREFIX_LENGTHS + 1))
+                .unwrap_err()
+                .0
+                .starts_with("prefix rules of more than")
+        );
+    }
+
+    #[test]
+    fn a_policy_file_others_can_write_is_skipped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        write(tmp.path(), "b.json", r#"{"sandbox": "sb1"}"#);
+        let file = tmp.path().join("b.json");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Policies::load(tmp.path()).loaded.len(), 1);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(Policies::load(tmp.path()), Policies::default());
+        assert!(read(&file).unwrap_err().0.contains("writable by its group"));
+    }
+
+    #[test]
+    fn past_the_file_limit_the_first_files_by_name_are_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for i in 0..=MAX_FILES {
+            write(
+                tmp.path(),
+                &format!("{i:04}.json"),
+                &format!(r#"{{"sandbox": "sb{i}"}}"#),
+            );
+        }
+        let loaded = Policies::load(tmp.path()).loaded;
+        assert_eq!(loaded.len(), MAX_FILES);
+        assert_eq!(loaded[0].name, tmp.path().join("0000.json"));
+        assert_eq!(
+            loaded[MAX_FILES - 1].name,
+            tmp.path().join(format!("{:04}.json", MAX_FILES - 1))
+        );
     }
 
     #[test]

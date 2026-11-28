@@ -792,7 +792,9 @@ impl Delivery {
 }
 
 /// Sends the sandbox's policy on `writer`, and again whenever it changes. A
-/// sandbox more than one file selects gets none.
+/// sandbox more than one file selects gets none. One that a file selected
+/// keeps that policy when no file selects it any more, or the files cannot be
+/// read: relaxing it takes a file that selects it (ADR 0021).
 async fn deliver(
     mut writer: OwnedWriteHalf,
     mut policies: PolicyWatch,
@@ -800,6 +802,8 @@ async fn deliver(
     sent: SentPolicies,
 ) {
     let mut last = None;
+    // Whether a file's policy, not the empty one, was sent.
+    let mut selected = false;
     loop {
         let next = {
             let all = policies.borrow_and_update();
@@ -808,8 +812,18 @@ async fn deliver(
                 sandbox: &known.sandbox,
             };
             match all.select(&subject) {
+                Selection::Empty(_) if selected => {
+                    eprintln!(
+                        "creche-sink: sandbox {} keeps its policy: no file selects it any more",
+                        short(&known.sandbox)
+                    );
+                    None
+                }
                 Selection::Empty(encoded) => Some(encoded),
-                Selection::One(encoded) => Some(encoded.clone()),
+                Selection::One(encoded) => {
+                    selected = true;
+                    Some(encoded.clone())
+                }
                 Selection::Ambiguous(names) => {
                     let names: Vec<_> = names.iter().map(|n| n.display().to_string()).collect();
                     eprintln!(
@@ -1212,6 +1226,93 @@ mod tests {
                 .map(|v| v["creche.policy.sent"].clone())
                 .collect();
             assert_eq!(sent, [true, false]);
+        });
+    }
+
+    #[test]
+    fn a_sandbox_no_file_selects_gets_the_empty_policy() {
+        runtime().block_on(async {
+            let (tx, _rx) = channel(8);
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let task = policed(host, Policies::default(), tx);
+            let mut taking = hello();
+            taking.flags = taking.flags.with(HelloFlags::POLICY);
+            guest.write_all(taking.as_bytes()).await.unwrap();
+            let want = crate::policy::empty();
+            let mut got = vec![0; want.records.len()];
+            within(guest.read_exact(&mut got)).await.unwrap();
+            assert_eq!(got, want.records);
+            drop(guest);
+            within(task).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_sandbox_keeps_its_policy_when_no_file_selects_it_any_more() {
+        runtime().block_on(async {
+            let tmp = test_dir();
+            let file = tmp.path().join("sb.json");
+            let text = |prefix: &str| {
+                format!(
+                    r#"{{"select": {{"sandbox": "sb"}}, "scope": "/", "default": "allow",
+                        "mode": "audit", "rules": [{{"action": "deny", "exec": "{prefix}"}}]}}"#
+                )
+            };
+            std::fs::write(&file, text("/tmp/")).unwrap();
+            let (ptx, prx) = watch::channel(Arc::new(Policies::load(tmp.path())));
+            let (tx, _rx) = channel(8);
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let checks = Checks {
+                policy: Some((
+                    prx,
+                    Known {
+                        pod: None,
+                        sandbox: Arc::from("sb"),
+                    },
+                )),
+                ..Checks::default()
+            };
+            let peer = Peer {
+                pid: None,
+                uid: None,
+            };
+            let task = tokio::spawn(receive(
+                host,
+                Origin::from("sb"),
+                checks,
+                peer,
+                Signing::Off,
+                Format::Json,
+                tx,
+            ));
+            let mut taking = hello();
+            taking.flags = taking.flags.with(HelloFlags::POLICY);
+            guest.write_all(taking.as_bytes()).await.unwrap();
+            let first = Policies::load(tmp.path());
+            let Selection::One(first) = first.select(&Subject {
+                pod: None,
+                sandbox: "sb",
+            }) else {
+                panic!("not selected");
+            };
+            let mut got = vec![0; first.records.len()];
+            within(guest.read_exact(&mut got)).await.unwrap();
+            // The file goes: nothing is sent, the policy stays.
+            std::fs::remove_file(&file).unwrap();
+            ptx.send_replace(Arc::new(Policies::load(tmp.path())));
+            let mut buf = [0; 64];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), guest.read(&mut buf))
+                    .await
+                    .is_err()
+            );
+            // A file selecting it again replaces it.
+            std::fs::write(&file, text("/var/")).unwrap();
+            ptx.send_replace(Arc::new(Policies::load(tmp.path())));
+            let n = within(guest.read(&mut buf)).await.unwrap();
+            assert!(n > 0);
+            drop(guest);
+            within(task).await.unwrap();
         });
     }
 

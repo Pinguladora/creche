@@ -217,11 +217,16 @@ the pipelines they already feed.
   `crates/creche-sink/src/policy.rs` for the format). The sink sends the
   selected policy after the observer's hello, again when the file changes, and
   a sandbox no file selects an empty one. More than one file selecting a sandbox
-  sends none. Only root or the sink's user may be able to write DIR, or no
-  policy is read from it. The observer confirms each policy in a `creche.policy.applied`
+  sends none, and a sandbox no file selects any more keeps the policy it has.
+  Only root or the sink's user may be able to write DIR or a policy file, or
+  it is not read. Unknown keys, enforce mode (until a policy can be replaced
+  atomically) and prefix rules of more than 32 different lengths are refused.
+  The observer confirms each policy in a `creche.policy.applied`
   line with its SHA-256 digest (`creche.policy.sent` says whether the sink sent
   it), and reports what it would refuse, or audits, in `creche.policy.verdict`
-  lines with the rule that matched. Nothing is refused yet.
+  lines with the rule that matched. A policy it does not take is a
+  `creche.policy.refused` line with `creche.policy.refusal` saying why. Nothing
+  is refused yet.
 - **Signed streams** (`--spiffe-socket PATH`): the sink takes its X.509-SVID from
   the SPIFFE Workload API. Each stream starts with a fresh P-256 key whose public
   half (`creche.audit.key`) the SVID signs (`creche.audit.key_sig`, with the SVID
