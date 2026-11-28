@@ -221,12 +221,15 @@ the pipelines they already feed.
   Only root or the sink's user may be able to write DIR or a policy file, or
   it is not read. Unknown keys, enforce mode (until a policy can be replaced
   atomically) and prefix rules of more than 32 different lengths are refused.
-  The observer confirms each policy in a `creche.policy.applied`
-  line with its SHA-256 digest (`creche.policy.sent` says whether the sink sent
-  it), and reports what it would refuse, or audits, in `creche.policy.verdict`
-  lines with the rule that matched. A policy it does not take is a
-  `creche.policy.refused` line with `creche.policy.refusal` saying why. Nothing
-  is refused yet.
+  The observer confirms each policy in a `creche.policy.applied` line with its
+  SHA-256 digest. `creche.policy.sent` says whether the digest is one of the
+  last policies the sink sent on that connection. It is only in live JSON from a
+  sink sending policies, not in raw output or a decoded capture, and a missing
+  field or a `false` for a long-gone policy does not prove the sink never sent
+  it. The observer then reports what it would refuse, or audits, in
+  `creche.policy.verdict` lines with the rule that matched. A policy it does not
+  take is a `creche.policy.refused` line with `creche.policy.refusal` saying
+  why. Nothing is refused yet.
 - **Signed streams** (`--spiffe-socket PATH`): the sink takes its X.509-SVID from
   the SPIFFE Workload API. Each stream starts with a fresh P-256 key whose public
   half (`creche.audit.key`) the SVID signs (`creche.audit.key_sig`, with the SVID

@@ -114,14 +114,26 @@ fn render(
             Some(guard.hello(flags.contains(HelloFlags::GUARDED), observed_ns))
         }
         (Body::PolicyApplied { digest }, _, Some(sent)) => Some(sent.contains(digest)),
+        (Body::PolicyRefused { digest, reason }, _, Some(sent)) => {
+            sent.refused(*digest, *reason);
+            None
+        }
         _ => None,
     };
     json::render_judged(origin, record, task, cgroup, judged, observed_ns, seq, out);
 }
 
-/// The digests of the last policies sent on a connection, newest last.
+/// The digests of the last policies sent on a connection, newest last, and
+/// the last policy the observer refused, for the sender to act on.
 #[derive(Clone, Debug, Default)]
-pub struct SentPolicies(Arc<std::sync::Mutex<std::collections::VecDeque<[u8; 32]>>>);
+pub struct SentPolicies(Arc<SentInner>);
+
+#[derive(Debug, Default)]
+struct SentInner {
+    recent: std::sync::Mutex<std::collections::VecDeque<[u8; 32]>>,
+    refused: std::sync::Mutex<Option<([u8; 32], u16)>>,
+    refusal: tokio::sync::Notify,
+}
 
 impl SentPolicies {
     /// Most digests kept: the observer confirms the policies it takes in
@@ -132,6 +144,7 @@ impl SentPolicies {
     pub fn push(&self, digest: [u8; 32]) {
         let mut sent = self
             .0
+            .recent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if sent.len() == Self::KEPT {
@@ -144,9 +157,30 @@ impl SentPolicies {
     #[must_use]
     pub fn contains(&self, digest: &[u8; 32]) -> bool {
         self.0
+            .recent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(digest)
+    }
+
+    /// Notes that the observer refused the policy with `digest`, for `reason`.
+    pub fn refused(&self, digest: [u8; 32], reason: u16) {
+        *self
+            .0
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((digest, reason));
+        self.0.refusal.notify_one();
+    }
+
+    /// Waits for a refusal, then takes it.
+    pub async fn next_refusal(&self) -> Option<([u8; 32], u16)> {
+        self.0.refusal.notified().await;
+        self.0
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 

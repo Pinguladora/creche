@@ -31,5 +31,5 @@ exclude_re = [
   'creche-sink/src/otlp\.rs:41:32: replace \* with \+',
   # At exactly MAX_FILES files, > or >= only decides whether a note goes to
   # stderr: the truncation keeps them all either way.
-  'creche-sink/src/policy\.rs:\d+:\d+: replace > with >= in Policies::load',
+  'creche-sink/src/policy\.rs:\d+:\d+: replace > with (>=|==) in Policies::load',
 ]

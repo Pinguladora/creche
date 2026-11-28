@@ -23,7 +23,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read as _;
 use std::net::IpAddr;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use creche_wire::MAX_RECORD_LEN;
@@ -214,8 +214,9 @@ pub fn parse(text: &str) -> Result<(Select, Encoded), Invalid> {
         rules: u32::try_from(file.rules.len()).unwrap_or(u32::MAX),
         scope: file.scope.as_bytes(),
     };
-    let len = encode_policy(&policy, &mut out)
-        .ok_or_else(|| Invalid("scope is not an absolute cgroup path".into()))?;
+    let len = encode_policy(&policy, &mut out).ok_or_else(|| {
+        Invalid("scope is not a plain absolute cgroup path: no empty, . or .. part".into())
+    })?;
     records.extend_from_slice(out.get(..len).unwrap_or_default());
     let digest = Sha256::digest(&records).into();
     Ok((select, Encoded { records, digest }))
@@ -258,18 +259,22 @@ fn rule(r: &FileRule) -> Result<Rule<'_>, Invalid> {
 /// A network, `ADDR/BITS` or a bare address, with an optional `[lo, hi]` port
 /// range, all ports by default.
 fn network(net: &str, ports: Option<&[u16]>) -> Result<Matcher<'static>, Invalid> {
-    let (addr, bits) = net.split_once('/').unwrap_or((net, ""));
+    let (addr, bits) = match net.split_once('/') {
+        Some((addr, bits)) => (addr, Some(bits)),
+        None => (net, None),
+    };
     let addr: IpAddr = addr
         .parse()
         .or_else(|_| invalid(format!("{net:?} is not an address or network")))?;
     let most = if addr.is_ipv4() { 32 } else { 128 };
-    let prefix_bits = if bits.is_empty() {
-        most
-    } else {
-        bits.parse()
+    // A bare address is the one host. A slash needs a prefix length.
+    let prefix_bits = match bits {
+        None => most,
+        Some(bits) => bits
+            .parse()
             .ok()
             .filter(|b| *b <= most)
-            .ok_or_else(|| Invalid(format!("{net:?} has a bad prefix length")))?
+            .ok_or_else(|| Invalid(format!("{net:?} has a bad prefix length")))?,
     };
     let (port_lo, port_hi) = match ports {
         None => (0, u16::MAX),
@@ -303,50 +308,56 @@ pub enum Selection<'a> {
 }
 
 impl Policies {
-    /// Reads every `.json` file in `dir`, in name order. Invalid files are
-    /// reported on stderr and skipped. A directory that a user other than root
-    /// or the sink's own could write to gives no policies: whoever writes it
-    /// chooses every sandbox's policy.
-    #[must_use]
-    pub fn load(dir: &Path) -> Self {
-        if let Err(why) = trusted(dir) {
-            eprintln!("creche-sink: policies in {} not read: {why}", dir.display());
-            return Self::default();
+    /// Reads the first [`MAX_FILES`] `.json` files in `dir` by name. Invalid
+    /// files are reported on stderr and skipped, and deleted ones are gone.
+    ///
+    /// # Errors
+    ///
+    /// When the scan cannot tell the policies apart from a failure: the
+    /// directory or a file could not be read, or a user other than root or the
+    /// sink's own could write the directory, and whoever writes it chooses
+    /// every sandbox's policy. The policies read before should then stay.
+    pub fn load(dir: &Path) -> Result<Self, Invalid> {
+        trusted(dir)?;
+        // Only the first names are kept while the directory is read.
+        let mut first = std::collections::BinaryHeap::new();
+        let mut found = 0_usize;
+        for entry in fs::read_dir(dir).or_else(|e| invalid(e.to_string()))? {
+            let path = entry.or_else(|e| invalid(e.to_string()))?.path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            found = found.saturating_add(1);
+            first.push(path);
+            if first.len() > MAX_FILES {
+                first.pop();
+            }
         }
-        let mut names: Vec<PathBuf> = fs::read_dir(dir).map_or_else(
-            |_| Vec::new(),
-            |entries| {
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|x| x == "json"))
-                    .collect()
-            },
-        );
-        names.sort();
-        if names.len() > MAX_FILES {
+        if found > MAX_FILES {
             eprintln!(
                 "creche-sink: {} policy files past the first {MAX_FILES} in {} not read",
-                names.len() - MAX_FILES,
+                found - MAX_FILES,
                 dir.display()
             );
-            names.truncate(MAX_FILES);
         }
-        let loaded = names
-            .into_iter()
-            .filter_map(|name| match read(&name) {
-                Ok((select, encoded)) => Some(Loaded {
+        let mut loaded = Vec::new();
+        for name in first.into_sorted_vec() {
+            match read(&name) {
+                Ok((select, encoded)) => loaded.push(Loaded {
                     name,
                     select,
                     encoded,
                 }),
-                Err(e) => {
+                Err(Unread::Gone) => {}
+                Err(Unread::Invalid(e)) => {
                     eprintln!("creche-sink: policy {} skipped: {e}", name.display());
-                    None
                 }
-            })
-            .collect();
-        Self { loaded }
+                Err(Unread::Failed(e)) => {
+                    return invalid(format!("{} could not be read: {e}", name.display()));
+                }
+            }
+        }
+        Ok(Self { loaded })
     }
 
     /// The policy `subject` gets.
@@ -388,22 +399,50 @@ fn writable_only_by_us(meta: &fs::Metadata) -> Result<(), Invalid> {
     Ok(())
 }
 
-fn read(name: &Path) -> Result<(Select, Encoded), Invalid> {
+/// Why a policy file was not read.
+enum Unread {
+    /// It was deleted.
+    Gone,
+    /// It is not a valid policy, or others could write it.
+    Invalid(Invalid),
+    /// Reading it failed, so what it holds is not known.
+    Failed(std::io::Error),
+}
+
+fn read(name: &Path) -> Result<(Select, Encoded), Unread> {
+    let failed = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Unread::Gone
+        } else {
+            Unread::Failed(e)
+        }
+    };
     // The file is in the operator's directory, which `trusted` checked only
     // root or the sink's user can write, and a ConfigMap's files are links.
+    // Opened without blocking, so a FIFO planted there cannot stall loading.
     // nosemgrep: host-follows-a-path
-    let file = fs::File::open(name).or_else(|e| invalid(e.to_string()))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(name)
+        .map_err(failed)?;
+    let meta = file.metadata().map_err(Unread::Failed)?;
+    if !meta.is_file() {
+        return Err(Unread::Invalid(Invalid("not a regular file".into())));
+    }
     // The file as opened, a link followed: whoever can write it chooses
     // policies too.
-    writable_only_by_us(&file.metadata().or_else(|e| invalid(e.to_string()))?)?;
+    writable_only_by_us(&meta).map_err(Unread::Invalid)?;
     let mut text = String::new();
     file.take(MAX_FILE_LEN + 1)
         .read_to_string(&mut text)
-        .or_else(|e| invalid(e.to_string()))?;
+        .map_err(Unread::Failed)?;
     if text.len() as u64 > MAX_FILE_LEN {
-        return invalid(format!("longer than {MAX_FILE_LEN} bytes"));
+        return Err(Unread::Invalid(Invalid(format!(
+            "longer than {MAX_FILE_LEN} bytes"
+        ))));
     }
-    parse(&text)
+    parse(&text).map_err(Unread::Invalid)
 }
 
 /// The policy of a sandbox no file selects: nothing to check.
@@ -520,6 +559,12 @@ mod tests {
             ),
             ("10.0.0.0/8", "10.0.0.0/33", "rule 2: \"10.0.0.0/33\""),
             ("[1, 65535]", "[9, 1]", "rule 2: ports"),
+            ("10.0.0.0/8", "10.0.0.0/", "rule 2: \"10.0.0.0/\""),
+            (
+                r#""/kubepods.slice""#,
+                r#""/kubepods.slice/.""#,
+                "scope is not",
+            ),
             (
                 r#""action": "deny", "open""#,
                 r#""action": "drop", "open""#,
@@ -549,9 +594,19 @@ mod tests {
         );
     }
 
+    /// Writes `text` to `path`, in a directory, only their owner can write,
+    /// whatever the umask.
+    fn put(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = path.parent().unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
     fn write(dir: &Path, name: &str, select: &str) {
         let text = EXAMPLE.replacen(r#"{"namespace": "agents", "pod": "planner-*"}"#, select, 1);
-        fs::write(dir.join(name), text).unwrap();
+        put(&dir.join(name), &text);
     }
 
     #[test]
@@ -566,7 +621,7 @@ mod tests {
         write(tmp.path(), "c.json", r#"{"namespace": "agents"}"#);
         fs::write(tmp.path().join("broken.json"), "{").unwrap();
         fs::write(tmp.path().join("notes.txt"), "ignored").unwrap();
-        let policies = Policies::load(tmp.path());
+        let policies = Policies::load(tmp.path()).unwrap();
         assert_eq!(policies.loaded.len(), 3);
         let subject = |pod, sandbox| Subject { pod, sandbox };
         // Only the sandbox selector.
@@ -625,11 +680,13 @@ mod tests {
             text.push_str(&" ".repeat(usize::try_from(len).unwrap() - EXAMPLE.len()));
             text
         };
-        fs::write(&file, padded(MAX_FILE_LEN)).unwrap();
+        put(&file, &padded(MAX_FILE_LEN));
         assert!(read(&file).is_ok());
-        fs::write(&file, padded(MAX_FILE_LEN + 1)).unwrap();
-        let why = read(&file).unwrap_err();
-        assert!(why.to_string().starts_with("longer than"), "{why}");
+        put(&file, &padded(MAX_FILE_LEN + 1));
+        assert!(matches!(
+            read(&file),
+            Err(Unread::Invalid(Invalid(why))) if why.starts_with("longer than")
+        ));
     }
 
     #[test]
@@ -638,10 +695,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), "b.json", r#"{"sandbox": "sb1"}"#);
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(Policies::load(tmp.path()).loaded.len(), 1);
+        assert_eq!(Policies::load(tmp.path()).unwrap().loaded.len(), 1);
+        // The policies read before stay: an error, not an empty set.
         for mode in [0o720, 0o702] {
             fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
-            assert_eq!(Policies::load(tmp.path()), Policies::default(), "{mode:o}");
+            assert!(Policies::load(tmp.path()).is_err(), "{mode:o}");
         }
         // Root's directories are trusted too.
         assert_eq!(trusted(Path::new("/")), Ok(()));
@@ -701,10 +759,13 @@ mod tests {
         write(tmp.path(), "b.json", r#"{"sandbox": "sb1"}"#);
         let file = tmp.path().join("b.json");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(Policies::load(tmp.path()).loaded.len(), 1);
+        assert_eq!(Policies::load(tmp.path()).unwrap().loaded.len(), 1);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
-        assert_eq!(Policies::load(tmp.path()), Policies::default());
-        assert!(read(&file).unwrap_err().0.contains("writable by its group"));
+        assert_eq!(Policies::load(tmp.path()).unwrap(), Policies::default());
+        assert!(matches!(
+            read(&file),
+            Err(Unread::Invalid(Invalid(why))) if why.contains("writable by its group")
+        ));
     }
 
     #[test]
@@ -719,13 +780,37 @@ mod tests {
                 &format!(r#"{{"sandbox": "sb{i}"}}"#),
             );
         }
-        let loaded = Policies::load(tmp.path()).loaded;
+        let loaded = Policies::load(tmp.path()).unwrap().loaded;
         assert_eq!(loaded.len(), MAX_FILES);
         assert_eq!(loaded[0].name, tmp.path().join("0000.json"));
         assert_eq!(
             loaded[MAX_FILES - 1].name,
             tmp.path().join(format!("{:04}.json", MAX_FILES - 1))
         );
+    }
+
+    #[test]
+    fn fifos_are_skipped_without_waiting_and_unreadable_files_keep_the_last_policies() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        write(tmp.path(), "b.json", r#"{"sandbox": "sb1"}"#);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            tmp.path().join("pipe.json"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+        // A FIFO with no writer would block a plain open.
+        assert_eq!(Policies::load(tmp.path()).unwrap().loaded.len(), 1);
+        // A file that cannot be read may select a sandbox: the scan fails.
+        if rustix::process::geteuid().as_raw() != 0 {
+            let file = tmp.path().join("b.json");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(Policies::load(tmp.path()).is_err());
+        }
     }
 
     #[test]
