@@ -83,11 +83,13 @@ struct linux_binprm {
 
 struct super_block {
 	unsigned long s_magic;
+	__u32 s_dev;
 } CO_RE;
 
 struct inode {
 	unsigned short i_mode;
 	struct super_block *i_sb;
+	unsigned long i_ino;
 } CO_RE;
 
 /* A name's hash and length, read together. The kernel nests them in anonymous

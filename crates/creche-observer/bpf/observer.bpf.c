@@ -552,8 +552,9 @@ int on_open(__u64 *ctx)
 #define OUT_WOULD_REFUSE 2
 #define OUT_AUDITED 3
 #define DEFAULT_RULE 0xffff
-#define FNV_OFFSET 0xcbf29ce484222325ULL
-#define FNV_PRIME 0x100000001b3ULL
+#define PREFIX_LENS 32
+#define HASH_SEED 0xcbf29ce484222325ULL
+#define PATH_WORDS (PATH_LEN / 8)
 
 /* Layouts shared with crates/creche-observer/src/policy.rs. */
 struct policy_cfg {
@@ -567,6 +568,10 @@ struct policy_cfg {
 	__u8 net_rules;
 	__u8 pad[3];
 	char scope[POLICY_SCOPE_LEN];
+	/* The lengths of the prefix rules, longest first, 0 after the last. */
+	__u16 prefix_lens[PREFIX_LENS];
+	/* A bit per length of a whole-path rule. */
+	__u8 exact_lens[PATH_LEN / 8];
 };
 
 struct path_key {
@@ -574,7 +579,7 @@ struct path_key {
 	__u8 exact; /* 1 for a whole path, 0 for a prefix ending in '/' */
 	__u16 len;
 	__u32 pad;
-	__u64 hash; /* FNV-1a of the first len bytes */
+	__u64 hash; /* path_hash of the first len bytes */
 };
 
 struct rule_val {
@@ -597,11 +602,20 @@ struct {
 	__type(value, struct policy_cfg);
 } policy SEC(".maps");
 
+/* A path rule: what it does, and its path, compared on a hash hit. A path can
+ * be chosen to hash like a rule's, so the hash alone only finds candidates. */
+struct path_rule {
+	struct rule_val v;
+	__u16 len;
+	__u8 pad[6];
+	char path[PATH_LEN];
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, POLICY_RULES);
 	__type(key, struct path_key);
-	__type(value, struct rule_val);
+	__type(value, struct path_rule);
 } policy_paths SEC(".maps");
 
 struct {
@@ -686,67 +700,160 @@ static __always_inline int decide(struct policy_cfg *c, struct rule_val *r, stru
 	return e->outcome == OUT_REFUSED ? -EPERM : 0;
 }
 
-/* A walk along a path, hashing it and looking up the prefix rule at each of
- * its slashes. */
-struct path_walk {
-	const char *path;
-	__u64 len; /* bytes to walk, NUL excluded */
-	__u64 hash;
-	__u8 target;
-	__u8 found;
-	struct rule_val best;
-};
-
-/* One byte of the walk. A bpf_loop callback, so the verifier checks it once
- * rather than once per byte. Returns 1 to stop. */
-static long walk_byte(__u64 i, struct path_walk *w)
+/* Path hashing, shared with crates/creche-observer/src/policy.rs (path_hash):
+ * 8 bytes at a time, little-endian, each word mixed into the state, then the
+ * bytes of a partial last word, zero-padded, then the length. */
+static __always_inline __u64 mix(__u64 x)
 {
-	struct path_key k = { .target = w->target };
-	struct rule_val *v;
-	char ch;
-
-	if (i >= w->len || i >= PATH_LEN - 1)
-		return 1;
-	ch = w->path[i];
-	w->hash = (w->hash ^ (__u8)ch) * FNV_PRIME;
-	if (ch == '/') {
-		k.len = i + 1;
-		k.hash = w->hash;
-		v = bpf_map_lookup_elem(&policy_paths, &k);
-		if (v) {
-			w->best = *v;
-			w->found = 1;
-		}
-	}
-	return 0;
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	x ^= x >> 33;
+	return x;
 }
 
-/* The longest rule matching path, n bytes with its NUL, copied into *best: a
- * prefix ending at one of its slashes, or the whole path. Hashes the path into
- * *hash. Returns best, or 0 when no rule matches. */
-static __always_inline struct rule_val *match_path(__u8 target, const char *path, long n,
-						   struct rule_val *best, __u64 *hash)
-{
-	struct path_walk w = {
-		.path = path,
-		.len = n - 1,
-		.hash = FNV_OFFSET,
-		.target = target,
-	};
-	struct path_key k = { .target = target, .exact = 1 };
-	struct rule_val *v;
+/* The hash state after each whole word of a path being matched: at[i] covers
+ * its first 8 * i bytes. */
+struct path_hashes {
+	__u64 at[PATH_WORDS + 1];
+};
 
-	bpf_loop(PATH_LEN, walk_byte, &w, 0);
-	k.len = w.len;
-	k.hash = w.hash;
-	v = bpf_map_lookup_elem(&policy_paths, &k);
-	if (v) {
-		w.best = *v;
-		w.found = 1;
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct path_hashes);
+} path_hashes SEC(".maps");
+
+/* Hashing a path, a word per step. */
+struct hash_walk {
+	const char *path;
+	struct path_hashes *hs;
+	__u64 len; /* bytes to hash, NUL excluded */
+};
+
+/* One word of a path. A bpf_loop callback, so the verifier checks it once.
+ * Returns 1 to stop. */
+static long hash_word(__u64 word, struct hash_walk *w)
+{
+	__u64 i = word & (PATH_WORDS - 1);
+
+	w->hs->at[i + 1] = mix(w->hs->at[i] ^ *(__u64 *)(w->path + i * 8));
+	return i * 8 + 8 >= w->len;
+}
+
+/* The hash of the first len bytes of path, from the word states in hs. */
+static __always_inline __u64 prefix_hash(struct path_hashes *hs, const char *path, __u64 len)
+{
+	__u64 q = (len >> 3) & (PATH_WORDS - 1), r = len & 7;
+	__u64 x = hs->at[q];
+
+	if (r)
+		x = mix(x ^ (*(__u64 *)(path + q * 8) & ((1ULL << (r * 8)) - 1)));
+	return mix(x ^ len);
+}
+
+/* Comparing a rule's path with the path matched, a word per step. */
+struct path_cmp {
+	const char *a;
+	const char *b;
+	__u64 len;
+	__u8 differ;
+};
+
+static long cmp_word(__u64 word, struct path_cmp *c)
+{
+	__u64 i = word & (PATH_WORDS - 1), left = c->len - i * 8;
+	__u64 mask = left >= 8 ? ~0ULL : (1ULL << (left * 8)) - 1;
+
+	if ((*(__u64 *)(c->a + i * 8) ^ *(__u64 *)(c->b + i * 8)) & mask) {
+		c->differ = 1;
+		return 1;
 	}
-	*hash = w.hash;
-	*best = w.best;
-	return w.found ? best : 0;
+	return i * 8 + 8 >= c->len;
+}
+
+/* The rule found for key k, when its path is the first k.len bytes of path. */
+static __always_inline struct rule_val *rule_for(struct path_key *k, const char *path)
+{
+	struct path_rule *found = bpf_map_lookup_elem(&policy_paths, k);
+	struct path_cmp c = {};
+
+	if (!found || found->len != k->len)
+		return 0;
+	c.a = found->path;
+	c.b = path;
+	c.len = k->len;
+	bpf_loop(PATH_WORDS, cmp_word, &c, 0);
+	return c.differ ? 0 : &found->v;
+}
+
+/* The longest rule matching path, n bytes with its NUL: the whole path, or a
+ * prefix of one of the policy's prefix lengths ending in '/', longest first.
+ * A path no rule's length fits is not hashed at all. Otherwise it is hashed up
+ * to the longest length that could match, once, and looked up only at those
+ * lengths. Returns the rule, or 0. */
+static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 target,
+						   const char *path, long n)
+{
+	struct path_key k = { .target = target };
+	struct hash_walk w = { .path = path };
+	struct path_hashes *hs;
+	struct rule_val *v;
+	__u32 zero = 0;
+	__u64 len = n - 1;
+
+	__u8 whole;
+	__u64 need = 0;
+
+	if (n < 2 || len > PATH_LEN - 1)
+		return 0;
+	whole = c->exact_lens[(len >> 3) & (PATH_LEN / 8 - 1)] & (1 << (len & 7));
+	if (whole) {
+		need = len;
+	} else {
+		for (int j = 0; j < PREFIX_LENS; j++) {
+			__u16 l = c->prefix_lens[j];
+
+			if (l == 0)
+				break;
+			if (l <= len && path[(l - 1) & (PATH_LEN - 1)] == '/') {
+				need = l;
+				break;
+			}
+		}
+	}
+	if (!need)
+		return 0;
+	hs = bpf_map_lookup_elem(&path_hashes, &zero);
+	if (!hs)
+		return 0;
+	hs->at[0] = HASH_SEED;
+	w.hs = hs;
+	w.len = need;
+	bpf_loop(PATH_WORDS, hash_word, &w, 0);
+	if (whole) {
+		k.exact = 1;
+		k.len = len;
+		k.hash = prefix_hash(hs, path, len);
+		v = rule_for(&k, path);
+		if (v)
+			return v;
+	}
+	k.exact = 0;
+	for (int j = 0; j < PREFIX_LENS; j++) {
+		__u16 l = c->prefix_lens[j];
+
+		if (l == 0)
+			break;
+		if (l > need || path[(l - 1) & (PATH_LEN - 1)] != '/')
+			continue;
+		k.len = l;
+		k.hash = prefix_hash(hs, path, l);
+		v = rule_for(&k, path);
+		if (v)
+			return v;
+	}
+	return 0;
 }
 
 static __always_inline struct ev_verdict *verdict_scratch(void)
@@ -759,9 +866,8 @@ static __always_inline struct ev_verdict *verdict_scratch(void)
 static __always_inline int check_file(__u8 target, struct file *f)
 {
 	struct policy_cfg *c = policy_in_scope();
-	struct rule_val best = {}, *r;
+	struct rule_val *r;
 	struct ev_verdict *e;
-	__u64 hash;
 	long n;
 
 	if (stage == STAGE_ATTACH || !c)
@@ -776,14 +882,16 @@ static __always_inline int check_file(__u8 target, struct file *f)
 		e->path[0] = 0;
 		n = 1;
 	}
-	r = match_path(target, e->path, n, &best, &hash);
+	r = match_path(c, target, e->path, n);
 	fill_hdr(&e->hdr, EV_VERDICT, 0);
 	e->target = target;
 	e->family = 0;
 	e->port = 0;
 	__builtin_memset(e->addr, 0, sizeof(e->addr));
 	e->path_len = n;
-	return decide(c, r, e, hash, __builtin_offsetof(struct ev_verdict, path) + n);
+	/* Verdicts are rate-limited per file: its device and inode. */
+	return decide(c, r, e, f->f_inode->i_ino ^ ((__u64)f->f_inode->i_sb->s_dev << 40),
+		      __builtin_offsetof(struct ev_verdict, path) + n);
 }
 
 /* BPF LSM hooks get their arguments, then the verdict of the LSMs before them.

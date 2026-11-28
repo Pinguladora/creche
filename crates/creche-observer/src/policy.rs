@@ -8,6 +8,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::mem::size_of;
 use std::net::IpAddr;
 
+use creche_wire::PATH_LEN;
 use creche_wire::policy::{Action, MAX_RULES, Matcher, Mode, Policy, Rule, Target};
 use creche_wire::{Body, Record};
 use sha2::{Digest as _, Sha256};
@@ -15,16 +16,42 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 /// Longest scope path the BPF side compares, NUL excluded.
 pub const SCOPE_LEN: usize = 255;
+/// Most distinct prefix rule lengths: the BPF side looks a path up at each.
+pub const PREFIX_LENS: usize = 32;
 /// Rule index the BPF side reports for the policy's default.
 pub const DEFAULT_RULE: u16 = u16::MAX;
 
-/// FNV-1a, the hash the BPF side computes over a path as it walks it.
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The hash the BPF side computes over a path: 8 bytes at a time, as
+/// little-endian words, each mixed into the state, then the zero-padded bytes
+/// of a partial last word, then the length. A path can be chosen to hash like
+/// a rule's, so the BPF side compares the bytes on a hit.
 #[must_use]
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+pub fn path_hash(path: &[u8]) -> u64 {
+    let (words, rest) = path.as_chunks::<8>();
+    let mut h = HASH_SEED;
+    for word in words {
+        h = mix(h ^ u64::from_le_bytes(*word));
+    }
+    if !rest.is_empty() {
+        let mut w = [0; 8];
+        w[..rest.len()].copy_from_slice(rest);
+        h = mix(h ^ u64::from_le_bytes(w));
+    }
+    mix(h ^ path.len() as u64)
 }
+
+const fn mix(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x
+}
+
+// The BPF side loads the words in the machine's order.
+#[cfg(target_endian = "big")]
+compile_error!("path_hash assumes a little-endian guest");
 
 /// Key of a path rule: a whole path, or a directory prefix ending in `/`.
 #[repr(C)]
@@ -38,7 +65,7 @@ pub struct PathKey {
     pub len: u16,
     /// Zero.
     pub pad: u32,
-    /// [`fnv1a`] of those bytes.
+    /// [`path_hash`] of those bytes.
     pub hash: u64,
 }
 
@@ -56,6 +83,21 @@ pub struct RuleValue {
     pub port_lo: u16,
     /// Highest port matched, for network rules.
     pub port_hi: u16,
+}
+
+/// A path rule's map value: what it does, and its path, which the BPF side
+/// compares on a hash hit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoBytes, KnownLayout, Immutable)]
+pub struct PathValue {
+    /// What it does.
+    pub rule: RuleValue,
+    /// Bytes of `path`.
+    pub len: u16,
+    /// Zero.
+    pub pad: [u8; 6],
+    /// The path, zero-padded.
+    pub path: [u8; PATH_LEN],
 }
 
 /// Data of a network rule's LPM trie key: the IP version, then the address.
@@ -85,11 +127,16 @@ pub struct Config {
     pub pad: [u8; 3],
     /// The scope's path from the cgroup root, NUL-padded.
     pub scope: [u8; SCOPE_LEN + 1],
+    /// The lengths of the prefix rules, longest first, then zeros.
+    pub prefix_lens: [u16; PREFIX_LENS],
+    /// A bit per length of a whole-path rule, bit `len % 8` of byte `len / 8`.
+    pub exact_lens: [u8; PATH_LEN / 8],
 }
 
 const _: () = assert!(size_of::<PathKey>() == 16);
 const _: () = assert!(size_of::<RuleValue>() == 8);
-const _: () = assert!(size_of::<Config>() == 280);
+const _: () = assert!(size_of::<PathValue>() == 272);
+const _: () = assert!(size_of::<Config>() == 376);
 
 /// A policy ready for the maps.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +146,7 @@ pub struct Compiled {
     /// Settings, with `scope_id` still 0: the loader finds it.
     pub config: Config,
     /// Path rules.
-    pub paths: Vec<(PathKey, RuleValue)>,
+    pub paths: Vec<(PathKey, PathValue)>,
     /// Network rules: prefix length in bits, key data, value.
     pub nets: Vec<(u32, NetData, RuleValue)>,
 }
@@ -126,6 +173,8 @@ pub enum PolicyError {
     },
     /// The scope does not fit the BPF side's buffer.
     ScopeTooLong,
+    /// The prefix rules have more than [`PREFIX_LENS`] distinct lengths.
+    TooManyPrefixLengths,
     /// A record the host does not send.
     Unexpected(u16),
 }
@@ -135,7 +184,7 @@ pub enum PolicyError {
 pub struct Assembler {
     hasher: Sha256,
     rules: u32,
-    paths: HashMap<PathKey, RuleValue>,
+    paths: HashMap<PathKey, PathValue>,
     nets: HashMap<(u32, NetData), RuleValue>,
 }
 
@@ -181,7 +230,17 @@ impl Assembler {
         match rule.matcher {
             Matcher::Path(path) => {
                 if let Entry::Vacant(slot) = self.paths.entry(path_key(rule.target, path)) {
-                    slot.insert(value);
+                    // Rule paths are shorter than PATH_LEN (creche-wire checks it).
+                    let mut stored = [0; PATH_LEN];
+                    if let Some(dst) = stored.get_mut(..path.len()) {
+                        dst.copy_from_slice(path);
+                    }
+                    slot.insert(PathValue {
+                        rule: value,
+                        len: u16::try_from(path.len()).unwrap_or(u16::MAX),
+                        pad: [0; 6],
+                        path: stored,
+                    });
                 }
             }
             Matcher::Net {
@@ -213,6 +272,26 @@ impl Assembler {
             .ok_or(PolicyError::ScopeTooLong)?
             .copy_from_slice(policy.scope);
         self.hasher.update(bytes);
+        let mut lens: Vec<u16> = self
+            .paths
+            .keys()
+            .filter(|k| k.exact == 0)
+            .map(|k| k.len)
+            .collect();
+        lens.sort_unstable_by(|a, b| b.cmp(a));
+        lens.dedup();
+        let mut prefix_lens = [0; PREFIX_LENS];
+        prefix_lens
+            .get_mut(..lens.len())
+            .ok_or(PolicyError::TooManyPrefixLengths)?
+            .copy_from_slice(&lens);
+        let mut exact_lens = [0_u8; PATH_LEN / 8];
+        for k in self.paths.keys().filter(|k| k.exact == 1) {
+            let len = usize::from(k.len);
+            if let Some(byte) = exact_lens.get_mut(len / 8) {
+                *byte |= 1 << (len % 8);
+            }
+        }
         let path_targets = self.paths.keys().fold(0_u8, |bits, k| {
             bits | 1_u8.checked_shl(k.target.into()).unwrap_or(0)
         });
@@ -227,9 +306,11 @@ impl Assembler {
             net_rules: u8::from(!self.nets.is_empty()),
             pad: [0; 3],
             scope,
+            prefix_lens,
+            exact_lens,
         };
         let mut paths: Vec<_> = self.paths.drain().collect();
-        paths.sort_by_key(|(_, v)| v.rule);
+        paths.sort_by_key(|(_, v)| v.rule.rule);
         let mut nets: Vec<_> = self.nets.drain().map(|((b, d), v)| (b, d, v)).collect();
         nets.sort_by_key(|(_, _, v)| v.rule);
         Ok(Compiled {
@@ -249,7 +330,7 @@ pub fn path_key(target: Target, path: &[u8]) -> PathKey {
         exact: u8::from(path.last() != Some(&b'/')),
         len: u16::try_from(path.len()).unwrap_or(u16::MAX),
         pad: 0,
-        hash: fnv1a(path),
+        hash: path_hash(path),
     }
 }
 
@@ -344,33 +425,43 @@ mod tests {
             compiled.digest,
             <[u8; 32]>::from(Sha256::digest(records.concat()))
         );
+        let rules: Vec<_> = compiled
+            .paths
+            .iter()
+            .map(|(k, v)| {
+                (
+                    *k,
+                    v.rule.action,
+                    v.rule.rule,
+                    &v.path[..usize::from(v.len)],
+                )
+            })
+            .collect();
         assert_eq!(
-            compiled.paths,
+            rules,
             [
                 (
                     path_key(Target::Exec, b"/usr/bin/"),
-                    RuleValue {
-                        action: 0,
-                        pad: 0,
-                        rule: 0,
-                        port_lo: 0,
-                        port_hi: 0
-                    }
+                    0,
+                    0,
+                    &b"/usr/bin/"[..]
                 ),
                 (
                     path_key(Target::Open, b"/etc/shadow"),
-                    RuleValue {
-                        action: 1,
-                        pad: 0,
-                        rule: 1,
-                        port_lo: 0,
-                        port_hi: 0
-                    }
+                    1,
+                    1,
+                    &b"/etc/shadow"[..]
                 ),
             ]
         );
+        // The stored path is zero-padded past its length.
+        assert!(compiled.paths[0].1.path[9..].iter().all(|&b| b == 0));
         assert_eq!(compiled.paths[0].0.exact, 0);
         assert_eq!(compiled.paths[1].0.exact, 1);
+        // The one prefix rule's length, then zeros, and the whole path's
+        // length, 11, as bit 3 of byte 1.
+        assert_eq!(compiled.config.prefix_lens[..2], [9, 0]);
+        assert_eq!(compiled.config.exact_lens[..2], [0, 0b1000]);
         let (bits, data, value) = compiled.nets[0];
         assert_eq!((bits, &data[..5]), (16, &[4, 10, 0, 0, 0][..]));
         assert_eq!((value.action, value.rule, value.port_lo), (2, 3, 443));
@@ -449,9 +540,27 @@ mod tests {
     }
 
     #[test]
-    fn fnv_matches_the_reference_values() {
-        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    fn path_hashes_mix_words_then_the_tail_then_the_length() {
+        // Fixed values, computed apart: the BPF side must hash the same (the
+        // L2 runs check it end to end).
+        for (path, hash) in [
+            (&b""[..], 0xecba_3df2_c338_3c52),
+            (&b"a"[..], 0x7f1b_6703_c1ad_c1f2),
+            (&b"/usr/bin"[..], 0x96c0_df6c_70cc_8299),
+            (&b"/usr/bin/"[..], 0xc43d_9c73_ecb5_ee28),
+            (&b"/etc/shadow"[..], 0x0944_3fad_279f_b086),
+        ] {
+            assert_eq!(path_hash(path), hash, "{path:?}");
+        }
+        assert_eq!(path_hash(b""), mix(HASH_SEED));
+        assert_eq!(path_hash(b"a"), mix(mix(HASH_SEED ^ 0x61) ^ 1));
+        let eight = u64::from_le_bytes(*b"/usr/bin");
+        assert_eq!(path_hash(b"/usr/bin"), mix(mix(HASH_SEED ^ eight) ^ 8));
+        assert_eq!(
+            path_hash(b"/usr/bin/"),
+            mix(mix(mix(HASH_SEED ^ eight) ^ 0x2f) ^ 9)
+        );
+        assert_ne!(path_hash(b"/a"), path_hash(b"/a\0"));
     }
 
     /// The policy made of `rules` and a policy record with `default`.
@@ -532,14 +641,51 @@ mod tests {
             all.extend_from_slice(&last);
             prop_assert_eq!(c.digest, <[u8; 32]>::from(Sha256::digest(&all)));
             prop_assert!(c.paths.len() <= records.len());
-            prop_assert!(c.paths.iter().all(|(_, v)| usize::from(v.rule) < records.len()));
+            prop_assert!(c.paths.iter().all(|(_, v)| usize::from(v.rule.rule) < records.len()));
             // Rule indices are distinct and in order.
-            prop_assert!(c.paths.windows(2).all(|w| w[0].1.rule < w[1].1.rule));
+            prop_assert!(c.paths.windows(2).all(|w| w[0].1.rule.rule < w[1].1.rule.rule));
             let targets = rules
                 .iter()
                 .fold(0_u8, |bits, (_, exec, _, _)| bits | if *exec { 0b10 } else { 0b100 });
             prop_assert_eq!(c.config.path_targets, targets);
             prop_assert_eq!(c.config.default_deny, u8::from(deny));
         }
+    }
+
+    #[test]
+    fn prefix_lengths_are_listed_longest_first_and_bounded() {
+        let dirs: Vec<Vec<u8>> = (1..=PREFIX_LENS + 1)
+            .map(|n| {
+                let mut p = vec![b'/'; 1];
+                p.resize(n, b'a');
+                p.push(b'/');
+                p
+            })
+            .collect();
+        let records = |n: usize| -> Vec<Vec<u8>> {
+            dirs[..n]
+                .iter()
+                .map(|d| {
+                    rule(&Rule {
+                        action: Action::Deny,
+                        target: Target::Open,
+                        matcher: Matcher::Path(d),
+                    })
+                })
+                .collect()
+        };
+        let c = compiled(&records(3), Action::Allow);
+        assert_eq!(c.config.prefix_lens[..4], [4, 3, 2, 0]);
+        let full = compiled(&records(PREFIX_LENS), Action::Allow);
+        assert_eq!(full.config.prefix_lens[0], 33);
+        let mut asm = Assembler::default();
+        for r in records(PREFIX_LENS + 1) {
+            assert_eq!(feed(&mut asm, &r), Ok(None));
+        }
+        let count = u32::try_from(PREFIX_LENS + 1).unwrap();
+        assert_eq!(
+            feed(&mut asm, &policy(count, Action::Allow, b"/")),
+            Err(PolicyError::TooManyPrefixLengths)
+        );
     }
 }

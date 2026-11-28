@@ -11,7 +11,7 @@ use aya::programs::lsm::LsmLink;
 use aya::programs::tp_btf::BtfTracePointLink;
 use aya::programs::{BtfTracePoint, FEntry, Lsm, Program};
 use aya::{Btf, Ebpf, EbpfLoader};
-use creche_observer::policy::{Compiled, Config, NetData};
+use creche_observer::policy::{Compiled, Config, NetData, PathValue};
 use zerocopy::IntoBytes as _;
 
 /// Byte buffer with an alignment the ELF parser can rely on.
@@ -53,7 +53,7 @@ const POLICY_MKDIR: (&str, &str) = ("policy_mkdir", "cgroup_mkdir");
 /// The policy maps, and the links of the policy programs while attached.
 struct PolicyProbes {
     config: Array<MapData, [u8; size_of::<Config>()]>,
-    paths: HashMap<MapData, [u8; 16], [u8; 8]>,
+    paths: HashMap<MapData, [u8; 16], [u8; size_of::<PathValue>()]>,
     nets: LpmTrie<MapData, NetData, [u8; 8]>,
     hooks: Vec<LsmLink>,
     mkdir: Option<BtfTracePointLink>,
@@ -397,6 +397,7 @@ mod tests {
             "policy_nets",
             "verdict_seen",
             "policy_scratch",
+            "path_hashes",
         ] {
             assert!(object.maps.contains_key(map), "missing map {map}");
         }
