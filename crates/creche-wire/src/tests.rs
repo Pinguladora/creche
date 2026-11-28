@@ -1001,6 +1001,10 @@ mod policy_records {
             },
             policy(b"kubepods"),
             policy(b"/a\0"),
+            policy(b"/work/."),
+            policy(b"/work/../other"),
+            policy(b"/work//a"),
+            policy(b"/work/"),
         ] {
             assert_eq!(encode_policy(&bad, &mut out), None, "{bad:?}");
         }
@@ -1129,7 +1133,7 @@ mod policy_records {
 
         #[test]
         fn policies_encode_exactly_when_valid_and_decode_to_themselves(
-            scope in proptest::collection::vec(prop_oneof![Just(b'/'), Just(0_u8), b'a'..=b'c'], 0..600),
+            scope in proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(0_u8), b'a'..=b'c'], 0..600),
             default in 0_u8..3,
             enforce in any::<bool>(),
             flags in any::<u16>(),
@@ -1142,12 +1146,14 @@ mod policy_records {
                 rules,
                 scope: &scope,
             };
-            let valid = default < 2
-                && flags < 4
-                && rules <= MAX_RULES
-                && scope.first() == Some(&b'/')
-                && scope.len() <= CGROUP_PATH_LEN
-                && !scope.contains(&0);
+            let plain = scope == b"/"
+                || (scope.first() == Some(&b'/')
+                    && scope.len() <= CGROUP_PATH_LEN
+                    && !scope.contains(&0)
+                    && scope[1..]
+                        .split(|&b| b == b'/')
+                        .all(|c| !c.is_empty() && c != b"." && c != b".."));
+            let valid = default < 2 && flags < 4 && rules <= MAX_RULES && plain;
             let mut out = [0; MAX_RECORD_LEN];
             match encode_policy(&p, &mut out) {
                 Some(len) => {

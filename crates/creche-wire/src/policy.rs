@@ -349,7 +349,7 @@ pub enum Refusal {
     EnforceUnsupported,
     /// A record the host does not send.
     UnexpectedRecord,
-    /// The kernel refused the maps or programs.
+    /// The kernel refused the maps or programs. No policy is in force.
     NotApplied,
 }
 
@@ -406,7 +406,8 @@ impl Refusal {
 }
 
 /// Sent by the observer when it does not put a policy in force. The policy in
-/// force before stays.
+/// force before stays, but for [`Refusal::NotApplied`]: the observer had
+/// started replacing it, and none is in force.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct PolicyRefusedRecord {
@@ -536,9 +537,21 @@ fn policy_ok(policy: &Policy<'_>) -> bool {
     matches!(policy.default, Action::Allow | Action::Deny)
         && policy.flags.bits() & !PolicyFlags::KNOWN == 0
         && policy.rules <= MAX_RULES
-        && policy.scope.first() == Some(&b'/')
-        && policy.scope.len() <= CGROUP_PATH_LEN
-        && !policy.scope.contains(&0)
+        && scope_ok(policy.scope)
+}
+
+/// Whether `scope` names a cgroup plainly: `/`, or absolute with no empty, `.`
+/// or `..` component and no trailing `/`, so its depth is its component count.
+fn scope_ok(scope: &[u8]) -> bool {
+    scope == b"/"
+        || (scope.first() == Some(&b'/')
+            && scope.len() <= CGROUP_PATH_LEN
+            && !scope.contains(&0)
+            && scope
+                .get(1..)
+                .unwrap_or_default()
+                .split(|&b| b == b'/')
+                .all(|c| !c.is_empty() && c != b"." && c != b".."))
 }
 
 /// The body of a policy, rule, policy-applied or verdict record.
