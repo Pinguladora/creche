@@ -30,6 +30,7 @@ usage: creche-sink [-d DIR] [-p PORT] [-b DIR | --no-pods] [-o json|raw]
       --otlp URL     also export the JSON lines as OpenTelemetry logs to a collector,
                      http://host[:port], zstd compressed (JSON output only)
       --otlp-protocol grpc (default, port 4317) or http (port 4318, path /v1/logs)
+      --policies DIR send each observer the policy its sandbox's file in DIR selects
       --spiffe-socket PATH  sign each stream's audit chain with the sink's X.509-SVID
                      from the SPIFFE Workload API at PATH (JSON output only)
       --verify FILE  check the audit chains in saved JSON output (- for stdin) and exit,
@@ -73,6 +74,7 @@ fn parse_args() -> Result<Option<Mode>, lexopt::Error> {
     let mut sinks = Vec::new();
     let mut nodes = None;
     let mut spiffe = None;
+    let mut policies = None;
     let mut otlp = None;
     let mut protocol = Protocol::Grpc;
     let mut format = Format::Json;
@@ -89,6 +91,7 @@ fn parse_args() -> Result<Option<Mode>, lexopt::Error> {
             Long("spiffe-id") => sinks.push(parser.value()?.string()?),
             Long("nodes") => nodes = Some(PathBuf::from(parser.value()?)),
             Long("spiffe-socket") => spiffe = Some(PathBuf::from(parser.value()?)),
+            Long("policies") => policies = Some(PathBuf::from(parser.value()?)),
             Long("otlp") => otlp = Some(parser.value()?.string()?),
             Long("otlp-protocol") => {
                 protocol = match parser.value()?.to_str() {
@@ -142,6 +145,7 @@ fn parse_args() -> Result<Option<Mode>, lexopt::Error> {
                 bundles,
                 otlp,
                 spiffe,
+                policies,
             },
         },
     }))

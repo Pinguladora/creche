@@ -14,6 +14,7 @@ pub mod k8s;
 pub mod listen;
 pub mod otlp;
 pub mod peer;
+pub mod policy;
 pub mod spiffe;
 pub mod stream;
 pub mod tasks;

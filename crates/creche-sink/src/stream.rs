@@ -55,6 +55,9 @@ struct JsonState {
     guard: Option<guard::Handle>,
     /// Whether the stream was told it no longer counts as guarded.
     unguarded: bool,
+    /// The digests of the policies sent on the stream's connection, when the
+    /// sink sends policies.
+    policies_sent: Option<SentPolicies>,
     /// Whether the stream's first record was seen.
     opened: bool,
     /// How long the sink held the stream's next read back itself, in
@@ -106,13 +109,45 @@ fn render(
 ) {
     let task = state.tasks.get(record.header.pid);
     let cgroup = task.and_then(|t| state.cgroups.get(t.cgroup_id));
-    let guarded = match (&record.body, &state.guard) {
-        (Body::Hello { flags, .. }, Some(guard)) => {
+    let judged = match (&record.body, &state.guard, &state.policies_sent) {
+        (Body::Hello { flags, .. }, Some(guard), _) => {
             Some(guard.hello(flags.contains(HelloFlags::GUARDED), observed_ns))
         }
+        (Body::PolicyApplied { digest }, _, Some(sent)) => Some(sent.contains(digest)),
         _ => None,
     };
-    json::render_judged(origin, record, task, cgroup, guarded, observed_ns, seq, out);
+    json::render_judged(origin, record, task, cgroup, judged, observed_ns, seq, out);
+}
+
+/// The digests of the last policies sent on a connection, newest last.
+#[derive(Clone, Debug, Default)]
+pub struct SentPolicies(Arc<std::sync::Mutex<std::collections::VecDeque<[u8; 32]>>>);
+
+impl SentPolicies {
+    /// Most digests kept: the observer confirms the policies it takes in
+    /// order, so it lags the sink by a few at most.
+    const KEPT: usize = 8;
+
+    /// Notes that the policy with `digest` was sent.
+    pub fn push(&self, digest: [u8; 32]) {
+        let mut sent = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sent.len() == Self::KEPT {
+            sent.pop_front();
+        }
+        sent.push_back(digest);
+    }
+
+    /// Whether the policy with `digest` was sent, among the last ones.
+    #[must_use]
+    pub fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(digest)
+    }
 }
 
 impl StreamDecoder {
@@ -138,6 +173,14 @@ impl StreamDecoder {
     #[must_use]
     pub fn with_guard(mut self, guard: &Arc<Guard>) -> Self {
         self.json.guard = Some(Guard::open(guard));
+        self
+    }
+
+    /// Also says, of each policy the observer confirms, whether it is one
+    /// `sent` holds.
+    #[must_use]
+    pub fn with_policies_sent(mut self, sent: SentPolicies) -> Self {
+        self.json.policies_sent = Some(sent);
         self
     }
 
@@ -468,6 +511,17 @@ mod tests {
         d.feed_at(&rec[10..], &"sb".into(), 7, &mut out).unwrap();
         assert_eq!(d.pending(), 0);
         assert_ne!(out, b"");
+    }
+
+    #[test]
+    fn only_the_last_policies_sent_are_kept() {
+        let sent = SentPolicies::default();
+        for n in 0..=8 {
+            sent.push([n; 32]);
+        }
+        assert!(!sent.contains(&[0; 32]));
+        assert!(sent.contains(&[1; 32]));
+        assert!(sent.contains(&[8; 32]));
     }
 
     #[test]

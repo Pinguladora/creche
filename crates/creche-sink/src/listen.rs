@@ -18,6 +18,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -27,8 +28,10 @@ use crate::json::{Attribution, Origin, Value, sink_event};
 use crate::k8s::{self, Containers, Unresolved};
 use crate::otlp::{self, Batch, Endpoint, Share};
 use crate::peer::{self, Refusal, Vmm};
+use crate::policy::{Policies, Selection, Subject};
 use crate::spiffe::{self, Svid};
-use crate::stream::{Format, StreamDecoder, now_ns};
+use crate::stream::{Format, SentPolicies, StreamDecoder, now_ns};
+use creche_wire::{Body, HELLO_LEN, HelloFlags};
 
 /// How often sandbox directories are rescanned.
 const SCAN_INTERVAL: Duration = Duration::from_millis(200);
@@ -56,6 +59,8 @@ const READ_CHUNK: usize = 65_536; // 64 KiB
 /// Open connections per sandbox. An observer keeps one, a restarted observer
 /// briefly two. Each connection costs a decoder and a task cache.
 const MAX_CONNECTIONS: usize = 4;
+/// How often the policy files are read again.
+const POLICY_RELOAD: Duration = Duration::from_secs(5);
 /// Longest sandbox id. containerd ids are at most 76 characters.
 const MAX_ID_LEN: usize = 76;
 
@@ -73,7 +78,13 @@ pub struct Options {
     pub otlp: Option<Endpoint>,
     /// The SPIFFE Workload API socket, to sign each stream's audit chain.
     pub spiffe: Option<PathBuf>,
+    /// The directory of policy files, to send each observer its sandbox's
+    /// policy (see [`crate::policy`]). `None` sends none.
+    pub policies: Option<PathBuf>,
 }
+
+/// The policy files in force, kept up to date from their directory.
+type PolicyWatch = watch::Receiver<Arc<Policies>>;
 
 /// The sink's current X.509-SVID, kept up to date from the Workload API.
 type SvidWatch = watch::Receiver<Option<Arc<Svid>>>;
@@ -122,12 +133,17 @@ where
         tokio::spawn(spiffe::watch(socket, stx));
         srx
     });
+    let policies = match options.policies.clone() {
+        Some(dir) => Some(watch_policies(dir).await),
+        None => None,
+    };
     let mut listeners: HashMap<String, Listener> = HashMap::new();
     let mut tick = tokio::time::interval(SCAN_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !writer.is_finished() {
         tick.tick().await;
-        scan(&dir, &options, svid.as_ref(), &mut listeners, &tx).await;
+        let shared = (svid.as_ref(), policies.as_ref());
+        scan(&dir, &options, shared, &mut listeners, &tx).await;
     }
     writer.await.unwrap_or_else(|e| Err(io::Error::other(e)))
 }
@@ -290,10 +306,38 @@ impl Drop for Listener {
 }
 
 /// Starts listeners for new sandboxes and stops the ones whose directory is gone.
+/// Reads the policy files in `dir`, and again every [`POLICY_RELOAD`], keeping
+/// the returned watch up to date while they change.
+async fn watch_policies(dir: PathBuf) -> PolicyWatch {
+    let load = |dir: PathBuf| async move {
+        tokio::task::spawn_blocking(move || Policies::load(&dir))
+            .await
+            .unwrap_or_default()
+    };
+    let (ptx, prx) = watch::channel(Arc::new(load(dir.clone()).await));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(POLICY_RELOAD).await;
+            let now = load(dir.clone()).await;
+            ptx.send_if_modified(|old| {
+                let changed = **old != now;
+                if changed {
+                    *old = Arc::new(now);
+                }
+                changed
+            });
+            if ptx.is_closed() {
+                return;
+            }
+        }
+    });
+    prx
+}
+
 async fn scan(
     dir: &Path,
     options: &Options,
-    svid: Option<&SvidWatch>,
+    (svid, policies): (Option<&SvidWatch>, Option<&PolicyWatch>),
     listeners: &mut HashMap<String, Listener>,
     tx: &Output,
 ) {
@@ -335,6 +379,7 @@ async fn scan(
             bundles: options.bundles.as_deref().map(Arc::from),
             svid: svid.cloned(),
             guard: Arc::default(),
+            policies: policies.cloned(),
         };
         let task = tokio::spawn(accept(listener, sandbox, options.format, tx.clone()));
         listeners.insert(name, Listener { task, socket });
@@ -370,15 +415,30 @@ struct Sandbox {
     svid: Option<SvidWatch>,
     /// What its streams showed of the observer's guard, for judging the next.
     guard: Arc<Guard>,
+    /// The policy files, when the sink sends policies.
+    policies: Option<PolicyWatch>,
 }
 
-/// What a stream's lines are checked against, beyond the stream itself.
+/// What a stream's lines are checked against, beyond the stream itself, and
+/// the policy the sink sends it.
 #[derive(Debug, Default)]
 struct Checks {
     /// The containers of the sandbox's pod, when it is known.
     containers: Option<Containers>,
     /// The guard evidence of the sandbox's streams.
     guard: Arc<Guard>,
+    /// The policy files and what the sandbox is known by, when the sink sends
+    /// policies.
+    policy: Option<(PolicyWatch, Known)>,
+}
+
+/// What a sandbox is known by, owned, for selecting its policy.
+#[derive(Clone, Debug)]
+struct Known {
+    /// Its pod's namespace and name, when known.
+    pod: Option<(Arc<str>, Arc<str>)>,
+    /// Its id.
+    sandbox: Arc<str>,
 }
 
 async fn accept(listener: UnixListener, sandbox: Sandbox, format: Format, tx: Output) {
@@ -424,7 +484,7 @@ async fn admit(
     let peer = Peer { pid, uid };
     match verdict {
         Ok(()) => {
-            let (origin, containers) = origin(&sandbox).await;
+            let (origin, containers, pod) = origin(&sandbox).await;
             let signing = match &sandbox.svid {
                 None => Signing::Off,
                 Some(svid) => svid
@@ -432,9 +492,17 @@ async fn admit(
                     .clone()
                     .map_or(Signing::Waiting, Signing::With),
             };
+            let policy = sandbox.policies.clone().map(|p| {
+                let known = Known {
+                    pod,
+                    sandbox: Arc::clone(&sandbox.id),
+                };
+                (p, known)
+            });
             let checks = Checks {
                 containers,
                 guard: Arc::clone(&sandbox.guard),
+                policy,
             };
             receive(stream, origin, checks, peer, signing, format, tx).await;
         }
@@ -506,10 +574,11 @@ fn stream_id() -> String {
 /// What the host attests about `sandbox`: its id and, when a bundle directory is
 /// set, the pod the container runtime recorded for it. Looked up once per
 /// connection, so a stream's pod cannot change while it runs. When the pod is
-/// known, also the checker for the containers the guest claims.
-async fn origin(sandbox: &Sandbox) -> (Origin, Option<Containers>) {
+/// known, also the checker for the containers the guest claims, and the pod's
+/// namespace and name.
+async fn origin(sandbox: &Sandbox) -> (Origin, Option<Containers>, Option<(Arc<str>, Arc<str>)>) {
     let Some(bundles) = sandbox.bundles.clone() else {
-        return (Origin::from(&*sandbox.id), None);
+        return (Origin::from(&*sandbox.id), None, None);
     };
     let (dir, id) = (Arc::clone(&bundles), Arc::clone(&sandbox.id));
     let attribution = tokio::task::spawn_blocking(move || k8s::resolve(&dir, &id))
@@ -527,7 +596,11 @@ async fn origin(sandbox: &Sandbox) -> (Origin, Option<Containers>) {
         }
         Attribution::None => None,
     };
-    (Origin::new(&sandbox.id, &attribution), containers)
+    let pod = match &attribution {
+        Attribution::Pod(pod) => Some((Arc::clone(&pod.namespace), Arc::clone(&pod.name))),
+        _ => None,
+    };
+    (Origin::new(&sandbox.id, &attribution), containers, pod)
 }
 
 /// Decodes one connection until it closes or turns out to be corrupt.
@@ -535,7 +608,7 @@ async fn origin(sandbox: &Sandbox) -> (Origin, Option<Containers>) {
 /// The stream starts with a `creche.stream.start` line naming its peer and ends
 /// with a `creche.stream.end` line saying why, then the last audit checkpoint.
 async fn receive(
-    mut stream: UnixStream,
+    stream: UnixStream,
     origin: Origin,
     checks: Checks,
     peer: Peer,
@@ -551,24 +624,22 @@ async fn receive(
         lines,
         share: None,
     };
-    let (mut decoder, signed) = match &signing {
-        Signing::With(svid) => match StreamDecoder::new(format).with_signed_audit(&id, svid) {
-            Ok(signed) => signed,
-            Err(e) => {
-                eprintln!("creche-sink: stream {id} is not signed: {e}");
-                (StreamDecoder::new(format).with_audit(), Vec::new())
-            }
-        },
-        Signing::Waiting => {
-            eprintln!("creche-sink: no SVID yet, stream {id} is not signed");
-            (StreamDecoder::new(format).with_audit(), Vec::new())
-        }
-        Signing::Off => (StreamDecoder::new(format).with_audit(), Vec::new()),
-    };
+    let (mut decoder, signed) = audited(&signing, format, &id);
     if let Some(containers) = checks.containers {
         decoder = decoder.with_containers(containers);
     }
     decoder = decoder.with_guard(&checks.guard);
+    let (mut stream, writer) = stream.into_split();
+    let sent = SentPolicies::default();
+    if checks.policy.is_some() {
+        decoder = decoder.with_policies_sent(sent.clone());
+    }
+    let mut delivery = Delivery::Waiting {
+        policy: checks.policy,
+        writer,
+        sent,
+        opening: Vec::new(),
+    };
     let mut fields = peer.fields();
     fields.extend(signed.iter().map(|(k, v)| (*k, Value::Str(v))));
     let mut lines = Vec::new();
@@ -585,6 +656,7 @@ async fn receive(
             Err(_) => break "read_error",
             Ok(n) => n,
         };
+        delivery.opened(chunk.get(..n).unwrap_or_default());
         let now = now_ns();
         decoder.held_back(held);
         // Decoding may block: the first claim of each container reads its
@@ -621,6 +693,7 @@ async fn receive(
             break "corrupt";
         }
     };
+    delivery.stop();
     let mut lines = Vec::new();
     let now = now_ns();
     decoder.note_guard(&origin, now, &mut lines);
@@ -633,6 +706,134 @@ async fn receive(
     );
     decoder.finish(&origin, now, &mut lines);
     let _ = tx.send(batch(now, lines)).await;
+}
+
+/// A decoder for stream `id` keeping an audit chain, signed when `signing`
+/// has an SVID, and the fields that say how.
+fn audited(
+    signing: &Signing,
+    format: Format,
+    id: &str,
+) -> (StreamDecoder, Vec<(&'static str, String)>) {
+    match signing {
+        Signing::With(svid) => match StreamDecoder::new(format).with_signed_audit(id, svid) {
+            Ok(signed) => signed,
+            Err(e) => {
+                eprintln!("creche-sink: stream {id} is not signed: {e}");
+                (StreamDecoder::new(format).with_audit(), Vec::new())
+            }
+        },
+        Signing::Waiting => {
+            eprintln!("creche-sink: no SVID yet, stream {id} is not signed");
+            (StreamDecoder::new(format).with_audit(), Vec::new())
+        }
+        Signing::Off => (StreamDecoder::new(format).with_audit(), Vec::new()),
+    }
+}
+
+/// Sending a stream its sandbox's policy, once its hello says the observer
+/// takes one.
+enum Delivery {
+    /// Before the stream's first record is in.
+    Waiting {
+        policy: Option<(PolicyWatch, Known)>,
+        writer: OwnedWriteHalf,
+        sent: SentPolicies,
+        /// The stream's first bytes, until they hold its first record.
+        opening: Vec<u8>,
+    },
+    /// Sending, while this task runs.
+    Sending(JoinHandle<()>),
+    /// The stream takes no policy.
+    Off,
+}
+
+impl Delivery {
+    /// Takes the stream's next bytes, and starts sending once its first record
+    /// is a hello from an observer that takes a policy.
+    fn opened(&mut self, data: &[u8]) {
+        let Self::Waiting { opening, .. } = self else {
+            return;
+        };
+        let want = usize::from(HELLO_LEN).saturating_sub(opening.len());
+        opening.extend_from_slice(data.get(..want.min(data.len())).unwrap_or_default());
+        if opening.len() < usize::from(HELLO_LEN) {
+            return;
+        }
+        let takes = matches!(
+            creche_wire::decode(opening),
+            Ok(Some((record, _)))
+                if matches!(record.body, Body::Hello { flags, .. } if flags.contains(HelloFlags::POLICY))
+        );
+        let Self::Waiting {
+            policy,
+            writer,
+            sent,
+            ..
+        } = std::mem::replace(self, Self::Off)
+        else {
+            return;
+        };
+        if let (true, Some((policies, known))) = (takes, policy) {
+            *self = Self::Sending(tokio::spawn(deliver(writer, policies, known, sent)));
+        } else {
+            // Dropping it would shut the connection's sending side, which the
+            // observer takes for the host going away.
+            writer.forget();
+        }
+    }
+
+    /// Stops sending, the stream having ended.
+    fn stop(&mut self) {
+        if let Self::Sending(task) = std::mem::replace(self, Self::Off) {
+            task.abort();
+        }
+    }
+}
+
+/// Sends the sandbox's policy on `writer`, and again whenever it changes. A
+/// sandbox more than one file selects gets none.
+async fn deliver(
+    mut writer: OwnedWriteHalf,
+    mut policies: PolicyWatch,
+    known: Known,
+    sent: SentPolicies,
+) {
+    let mut last = None;
+    loop {
+        let next = {
+            let all = policies.borrow_and_update();
+            let subject = Subject {
+                pod: known.pod.as_ref().map(|(ns, name)| (&**ns, &**name)),
+                sandbox: &known.sandbox,
+            };
+            match all.select(&subject) {
+                Selection::Empty(encoded) => Some(encoded),
+                Selection::One(encoded) => Some(encoded.clone()),
+                Selection::Ambiguous(names) => {
+                    let names: Vec<_> = names.iter().map(|n| n.display().to_string()).collect();
+                    eprintln!(
+                        "creche-sink: no policy for sandbox {}: selected by {}",
+                        short(&known.sandbox),
+                        names.join(", ")
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(encoded) = next
+            && last != Some(encoded.digest)
+        {
+            sent.push(encoded.digest);
+            if writer.write_all(&encoded.records).await.is_err() {
+                return;
+            }
+            last = Some(encoded.digest);
+        }
+        if policies.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Writes batches in arrival order, flushing whenever the backlog is empty, and
@@ -762,6 +963,7 @@ mod tests {
             bundles: bundles.map(Path::to_path_buf),
             otlp: None,
             spiffe: None,
+            policies: None,
         }
     }
 
@@ -784,7 +986,14 @@ mod tests {
         let vmm = vmm(&sandbox);
         let (tx, rx) = channel(8);
         let mut listeners = HashMap::new();
-        scan(tmp.path(), &options(None), None, &mut listeners, &tx).await;
+        scan(
+            tmp.path(),
+            &options(None),
+            (None, None),
+            &mut listeners,
+            &tx,
+        )
+        .await;
         assert_eq!(listeners.len(), 1);
         (tmp, vmm, listeners, rx)
     }
@@ -834,19 +1043,19 @@ mod tests {
             let (tx, mut rx) = channel(8);
             let mut listeners = HashMap::new();
 
-            scan(dir, &options(None), None, &mut listeners, &tx).await;
+            scan(dir, &options(None), (None, None), &mut listeners, &tx).await;
             assert!(listeners.is_empty(), "no clh.sock yet");
             tokio::fs::write(sandbox.join("clh.sock"), b"")
                 .await
                 .unwrap();
-            scan(dir, &options(None), None, &mut listeners, &tx).await;
+            scan(dir, &options(None), (None, None), &mut listeners, &tx).await;
             assert!(listeners.is_empty(), "nobody listens on clh.sock");
             tokio::fs::remove_file(sandbox.join("clh.sock"))
                 .await
                 .unwrap();
 
             let _vmm = vmm(&sandbox);
-            scan(dir, &options(None), None, &mut listeners, &tx).await;
+            scan(dir, &options(None), (None, None), &mut listeners, &tx).await;
             assert_eq!(listeners.len(), 1);
             let mode = std::fs::metadata(sandbox.join("clh.sock_7000"))
                 .unwrap()
@@ -863,7 +1072,7 @@ mod tests {
             assert_eq!(line["event.name"], "creche.observer.heartbeat");
 
             tokio::fs::remove_dir_all(&sandbox).await.unwrap();
-            scan(dir, &options(None), None, &mut listeners, &tx).await;
+            scan(dir, &options(None), (None, None), &mut listeners, &tx).await;
             assert!(listeners.is_empty());
         });
     }
@@ -902,6 +1111,107 @@ mod tests {
             drop(reader);
             guest.write_all(heartbeat().as_bytes()).await.unwrap();
             assert!(within(server).await.unwrap().is_err());
+        });
+    }
+
+    /// A stream of sandbox `sb` under `policies`, received from `host`.
+    fn policed(host: UnixStream, policies: Policies, tx: Output) -> tokio::task::JoinHandle<()> {
+        let (ptx, prx) = watch::channel(Arc::new(policies));
+        // The sender lives as long as the stream: it is leaked for the test.
+        std::mem::forget(ptx);
+        let known = Known {
+            pod: None,
+            sandbox: Arc::from("sb"),
+        };
+        let checks = Checks {
+            policy: Some((prx, known)),
+            ..Checks::default()
+        };
+        let peer = Peer {
+            pid: None,
+            uid: None,
+        };
+        tokio::spawn(receive(
+            host,
+            Origin::from("sb"),
+            checks,
+            peer,
+            Signing::Off,
+            Format::Json,
+            tx,
+        ))
+    }
+
+    #[test]
+    fn an_observer_that_takes_a_policy_gets_its_sandboxes_and_confirms_it() {
+        use creche_wire::policy::{POLICY_APPLIED_LEN, PolicyAppliedRecord};
+        runtime().block_on(async {
+            let tmp = test_dir();
+            std::fs::write(
+                tmp.path().join("sb.json"),
+                r#"{"select": {"sandbox": "sb"}, "scope": "/work", "default": "allow",
+                    "mode": "audit", "rules": [{"action": "deny", "exec": "/tmp/"}]}"#,
+            )
+            .unwrap();
+            let policies = Policies::load(tmp.path());
+            let Selection::One(want) = policies.select(&Subject {
+                pod: None,
+                sandbox: "sb",
+            }) else {
+                panic!("the file does not select sb");
+            };
+            let want = want.clone();
+            // An observer that takes no policy gets none.
+            let (tx, _rx) = channel(8);
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let task = policed(host, policies.clone(), tx);
+            guest.write_all(hello().as_bytes()).await.unwrap();
+            let mut buf = [0; 64];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), guest.read(&mut buf))
+                    .await
+                    .is_err()
+            );
+            drop(guest);
+            within(task).await.unwrap();
+            // One that does gets the records, and its confirmation is checked.
+            let (tx, mut rx) = channel(8);
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let task = policed(host, policies, tx);
+            let mut taking = hello();
+            taking.flags = taking.flags.with(HelloFlags::POLICY);
+            // The hello may come in pieces.
+            let (head, tail) = taking.as_bytes().split_at(10);
+            guest.write_all(head).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            guest.write_all(tail).await.unwrap();
+            let mut got = vec![0; want.records.len()];
+            within(guest.read_exact(&mut got)).await.unwrap();
+            assert_eq!(got, want.records);
+            let applied = |digest| PolicyAppliedRecord {
+                header: Header::for_observer(Kind::PolicyApplied, POLICY_APPLIED_LEN, 9, 2),
+                digest,
+            };
+            guest
+                .write_all(&[applied(want.digest).as_bytes(), applied([0; 32]).as_bytes()].concat())
+                .await
+                .unwrap();
+            guest.shutdown().await.unwrap();
+            within(task).await.unwrap();
+            // Sending stopped with the stream: the connection is closed.
+            assert!(closed(&mut guest).await);
+            let mut output = Vec::new();
+            while let Ok(batch) = rx.try_recv() {
+                output.extend(batch.lines);
+            }
+            let sent: Vec<serde_json::Value> = output
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["event.name"] == "creche.policy.applied")
+                .map(|v| v["creche.policy.sent"].clone())
+                .collect();
+            assert_eq!(sent, [true, false]);
         });
     }
 
@@ -992,6 +1302,7 @@ mod tests {
                 bundles: None,
                 svid: None,
                 guard: Arc::default(),
+                policies: None,
             };
             let (tx, mut rx) = channel(8);
             let _accept = tokio::spawn(accept(listener, sandbox, Format::Json, tx));
@@ -1085,8 +1396,66 @@ mod tests {
             let _vmm = vmm(&sandbox);
             let (tx, _rx) = channel(8);
             let mut listeners = HashMap::new();
-            scan(tmp.path(), &options(None), None, &mut listeners, &tx).await;
+            scan(
+                tmp.path(),
+                &options(None),
+                (None, None),
+                &mut listeners,
+                &tx,
+            )
+            .await;
             assert!(listeners.is_empty());
+        });
+    }
+
+    #[test]
+    fn policies_are_read_again_when_their_files_change() {
+        runtime().block_on(async {
+            tokio::time::pause();
+            let tmp = test_dir();
+            let mut rx = watch_policies(tmp.path().to_path_buf()).await;
+            assert_eq!(**rx.borrow_and_update(), Policies::default());
+            // Unchanged files change nothing.
+            tokio::time::sleep(POLICY_RELOAD * 2).await;
+            assert!(!rx.has_changed().unwrap());
+            std::fs::write(
+                tmp.path().join("sb.json"),
+                r#"{"select": {"sandbox": "sb"}, "scope": "/", "default": "deny",
+                    "mode": "audit", "rules": []}"#,
+            )
+            .unwrap();
+            within(rx.changed()).await.unwrap();
+            assert_ne!(**rx.borrow(), Policies::default());
+        });
+    }
+
+    #[test]
+    fn the_pod_a_policy_selects_comes_from_the_bundle() {
+        runtime().block_on(async {
+            let tmp = test_dir();
+            let bundle = tmp.path().join("0123456789abcdef");
+            std::fs::create_dir_all(&bundle).unwrap();
+            std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                bundle.join("config.json"),
+                r#"{"annotations":{"io.kubernetes.cri.container-type":"sandbox",
+                "io.kubernetes.cri.sandbox-id":"0123456789abcdef",
+                "io.kubernetes.cri.sandbox-name":"agent-7",
+                "io.kubernetes.cri.sandbox-namespace":"agents",
+                "io.kubernetes.cri.sandbox-uid":"1f2e"}}"#,
+            )
+            .unwrap();
+            let sandbox = Sandbox {
+                id: Arc::from("0123456789abcdef"),
+                vmm: Vmm::init(0),
+                bundles: Some(Arc::from(tmp.path())),
+                svid: None,
+                guard: Arc::default(),
+                policies: None,
+            };
+            let (_, _, pod) = origin(&sandbox).await;
+            let pod = pod.map(|(ns, name)| (ns.to_string(), name.to_string()));
+            assert_eq!(pod, Some(("agents".into(), "agent-7".into())));
         });
     }
 
@@ -1118,7 +1487,14 @@ mod tests {
             ];
             let (tx, mut rx) = channel(8);
             let mut listeners = HashMap::new();
-            scan(&vms, &options(Some(&bundles)), None, &mut listeners, &tx).await;
+            scan(
+                &vms,
+                &options(Some(&bundles)),
+                (None, None),
+                &mut listeners,
+                &tx,
+            )
+            .await;
             assert_eq!(listeners.len(), 2);
 
             for (id, pod, unresolved) in [
