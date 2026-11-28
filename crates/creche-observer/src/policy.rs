@@ -142,6 +142,10 @@ pub type NetData = [u8; 20];
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoBytes, KnownLayout, Immutable)]
 pub struct Config {
+    /// The scope cgroup's id, 0 until it exists. The loader sets it.
+    pub scope_id: u64,
+    /// Numbers the policies put in force, from 1. The loader sets it.
+    pub generation: u64,
     /// Depth of the scope below the cgroup root.
     pub scope_level: u32,
     /// Bytes of `scope`, NUL excluded.
@@ -171,7 +175,7 @@ pub struct Config {
 const _: () = assert!(size_of::<PathKey>() == 16);
 const _: () = assert!(size_of::<RuleValue>() == 8);
 const _: () = assert!(size_of::<PathValue>() == 272);
-const _: () = assert!(size_of::<Config>() == 368);
+const _: () = assert!(size_of::<Config>() == 384);
 const _: () = assert!(size_of::<NetValue>() == 136);
 
 /// A policy ready for the maps.
@@ -179,7 +183,7 @@ const _: () = assert!(size_of::<NetValue>() == 136);
 pub struct Compiled {
     /// SHA-256 of the bytes of the policy's records.
     pub digest: [u8; 32],
-    /// Settings, with `scope_id` still 0: the loader finds it.
+    /// Settings, with `scope_id` and `generation` still 0: the loader sets them.
     pub config: Config,
     /// Path rules.
     pub paths: Vec<(PathKey, PathValue)>,
@@ -228,7 +232,7 @@ pub enum PolicyError {
     HashCollision,
     /// A network keeps more than [`NET_RANGES`] port ranges.
     TooManyPortRanges,
-    /// Enforce mode, refused until a policy can be replaced atomically.
+    /// Enforce mode, refused until the observer can enforce.
     EnforceUnsupported,
     /// A record the host does not send.
     Unexpected(u16),
@@ -408,6 +412,8 @@ impl Assembler {
         });
         let nets = inherited(&self.nets)?;
         let config = Config {
+            scope_id: 0,
+            generation: 0,
             scope_level: scope_level(policy.scope),
             scope_len: u32::try_from(policy.scope.len()).unwrap_or(u32::MAX),
             active: 1,

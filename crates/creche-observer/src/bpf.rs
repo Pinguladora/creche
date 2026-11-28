@@ -6,12 +6,13 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow};
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, ArrayOfMaps, HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::lsm::LsmLink;
 use aya::programs::tp_btf::BtfTracePointLink;
 use aya::programs::{BtfTracePoint, FEntry, Lsm, Program};
 use aya::{Btf, Ebpf, EbpfLoader};
-use creche_observer::policy::{Compiled, Config, NetData, NetValue, PathValue};
+use creche_observer::policy::{Compiled, Config, NetData, NetValue, PathKey, PathValue};
+use creche_wire::policy::MAX_RULES;
 use zerocopy::IntoBytes as _;
 
 /// Byte buffer with an alignment the ELF parser can rely on.
@@ -50,13 +51,31 @@ const POLICY_LSM: [(&str, &str); 3] = [
 /// Notes the policy scope's id when the scope is created after the policy.
 const POLICY_MKDIR: (&str, &str) = ("policy_mkdir", "cgroup_mkdir");
 
+/// A policy's settings, as `policy` in the BPF object holds them.
+type ConfigMap = Array<MapData, [u8; size_of::<Config>()]>;
+/// A policy's path rules, as `policy_paths` holds them.
+type PathsMap = HashMap<MapData, [u8; size_of::<PathKey>()], [u8; size_of::<PathValue>()]>;
+/// A policy's network rules, as `policy_nets` holds them.
+type NetsMap = LpmTrie<MapData, NetData, [u8; size_of::<NetValue>()]>;
+
+/// `BPF_F_NO_PREALLOC`: a rules map takes memory only for the rules it holds.
+const NO_PREALLOC: u32 = 1;
+
 /// The policy maps, and the links of the policy programs while attached.
+///
+/// A policy is put in force whole: its settings and rules go into new maps,
+/// the rules into the slot of `paths` and `nets` the low bit of its generation
+/// picks, which the policy in force does not use, and then its settings
+/// replace those in force with one update of `config`.
 struct PolicyProbes {
-    config: Array<MapData, [u8; size_of::<Config>()]>,
-    paths: HashMap<MapData, [u8; 16], [u8; size_of::<PathValue>()]>,
-    nets: LpmTrie<MapData, NetData, [u8; size_of::<NetValue>()]>,
-    /// The scope cgroup's id, see `policy_scope` in the BPF object.
-    scope: Array<MapData, u64>,
+    /// The settings in force at 0, and at 1 those being put in force.
+    config: ArrayOfMaps<MapData, ConfigMap>,
+    /// Path rules by the low bit of their policy's generation.
+    paths: ArrayOfMaps<MapData, PathsMap>,
+    /// Network rules by the low bit of their policy's generation.
+    nets: ArrayOfMaps<MapData, NetsMap>,
+    /// The generation of the policy in force, 0 before the first.
+    generation: u64,
     /// The links of the [`POLICY_LSM`] programs, in that order, while attached.
     hooks: [Option<LsmLink>; 3],
     mkdir: Option<BtfTracePointLink>,
@@ -187,69 +206,72 @@ impl Probes {
     /// Puts `compiled` in force, the policy programs attached only while it has
     /// something to check. `cgroup_root` is where the scope is looked up.
     ///
-    /// The maps are refilled while the old policy is off, so for that moment
-    /// nothing is checked. Enforcing needs an atomic swap first.
+    /// The policy in force is replaced whole: every check sees either it or
+    /// `compiled`, never a mix or neither.
     ///
     /// # Errors
     ///
     /// When the policy programs are not loaded, or a map or attach fails. The
-    /// policy is then off.
+    /// policy in force then stays.
     pub fn apply(&mut self, compiled: &Compiled, cgroup_root: &Path) -> Result<()> {
         let Self { ebpf, policy, .. } = self;
         let p = policy
             .as_mut()
             .ok_or_else(|| anyhow!("the policy programs are not loaded"))?;
-        // Off first, with the new scope, so policy_mkdir already looks for it.
-        // The scope's id is then cleared, and looked up last: a scope made in
-        // between is found by one or the other, never lost to a stale write.
-        let mut off = compiled.config;
-        off.active = 0;
-        p.config.set(0, to_array(off.as_bytes())?, 0)?;
-        p.scope.set(0, &0, 0)?;
+        let generation = p.generation.wrapping_add(1);
+        let mut config = compiled.config;
+        config.generation = generation;
         if compiled.is_empty() {
+            // Settings that check nothing, then no programs.
+            config.active = 0;
+            p.config.set(0, &settings(&config)?, 0)?;
+            p.generation = generation;
             p.hooks = Default::default();
             p.mkdir = None;
             return Ok(());
         }
-        let keys: Vec<_> = p.paths.keys().collect::<Result<_, _>>()?;
-        for key in keys {
-            p.paths.remove(&key)?;
-        }
-        let keys: Vec<_> = p.nets.keys().collect::<Result<_, _>>()?;
-        for key in keys {
-            p.nets.remove(&key)?;
-        }
+        let slot = u32::from(generation & 1 == 1);
+        let mut paths = PathsMap::create(MAX_RULES, NO_PREALLOC)?;
         for (key, value) in &compiled.paths {
-            p.paths
-                .insert(to_array(key.as_bytes())?, to_array(value.as_bytes())?, 0)?;
+            paths.insert(to_array(key.as_bytes())?, to_array(value.as_bytes())?, 0)?;
         }
+        let mut nets = NetsMap::create(MAX_RULES, NO_PREALLOC)?;
         for (bits, data, value) in &compiled.nets {
-            p.nets
-                .insert(&Key::new(*bits, *data), to_array(value.as_bytes())?, 0)?;
+            nets.insert(&Key::new(*bits, *data), to_array(value.as_bytes())?, 0)?;
         }
+        p.paths.set(slot, &paths, 0)?;
+        p.nets.set(slot, &nets, 0)?;
         p.attach(ebpf, compiled.hooks())?;
-        p.config.set(0, to_array(compiled.config.as_bytes())?, 0)?;
-        let config = &compiled.config;
+        // The scope's id goes into the settings before policy_mkdir can see
+        // them at index 1, and policy_mkdir notes any made after. A scope made
+        // in between shows as a new id when looked up again: then new
+        // settings, with it. A scope removed keeps its id, which no process
+        // can have any more.
         let scope = config
             .scope
             .get(..config.scope_len as usize)
             .unwrap_or_default();
-        let scope = std::str::from_utf8(scope).unwrap_or_default();
-        // Only an id found is written: policy_mkdir may have written one. If
-        // the scope was made again meanwhile, its new id is written last, by
-        // policy_mkdir or by the next round here.
-        let dir = cgroup_root.join(scope.trim_start_matches('/'));
-        let mut written = None;
-        for _ in 0..3 {
-            let Ok(id) = fs::metadata(&dir).map(|m| m.ino()) else {
-                break;
-            };
-            if written == Some(id) {
-                break;
+        let dir = cgroup_root.join(
+            std::str::from_utf8(scope)
+                .unwrap_or_default()
+                .trim_start_matches('/'),
+        );
+        let id = || fs::metadata(&dir).map_or(0, |m| m.ino());
+        config.scope_id = id();
+        let mut tries = 0;
+        let next = loop {
+            let next = settings(&config)?;
+            p.config.set(1, &next, 0)?;
+            let now = id();
+            tries += 1;
+            if now == 0 || now == config.scope_id || tries == 3 {
+                break next;
             }
-            p.scope.set(0, &id, 0)?;
-            written = Some(id);
-        }
+            config.scope_id = now;
+        };
+        p.config.set(0, &next, 0)?;
+        p.generation = generation;
+        p.detach(compiled.hooks());
         Ok(())
     }
 
@@ -317,10 +339,10 @@ fn load_policy(ebpf: &mut Ebpf, btf: &Btf) -> Result<PolicyProbes> {
     prog.load(tracepoint, btf)
         .with_context(|| format!("loading {name}"))?;
     Ok(PolicyProbes {
-        config: Array::try_from(take_map(ebpf, "policy")?)?,
-        paths: HashMap::try_from(take_map(ebpf, "policy_paths")?)?,
-        nets: LpmTrie::try_from(take_map(ebpf, "policy_nets")?)?,
-        scope: Array::try_from(take_map(ebpf, "policy_scope")?)?,
+        config: ArrayOfMaps::try_from(take_map(ebpf, "policy")?)?,
+        paths: ArrayOfMaps::try_from(take_map(ebpf, "policy_paths")?)?,
+        nets: ArrayOfMaps::try_from(take_map(ebpf, "policy_nets")?)?,
+        generation: 0,
         hooks: Default::default(),
         mkdir: None,
     })
@@ -328,14 +350,11 @@ fn load_policy(ebpf: &mut Ebpf, btf: &Btf) -> Result<PolicyProbes> {
 
 impl PolicyProbes {
     /// Attaches the policy programs `needed` says the policy checks, in
-    /// [`POLICY_LSM`] order, and detaches the others, so an action no rule or
-    /// default applies to costs nothing.
+    /// [`POLICY_LSM`] order, before the policy is put in force.
     fn attach(&mut self, ebpf: &mut Ebpf, needed: [bool; 3]) -> Result<()> {
         for ((name, _), (link, needed)) in POLICY_LSM.iter().zip(self.hooks.iter_mut().zip(needed))
         {
-            if !needed {
-                *link = None;
-            } else if link.is_none() {
+            if needed && link.is_none() {
                 let prog: &mut Lsm = program(ebpf, name)?.try_into()?;
                 let id = prog.attach()?;
                 *link = Some(prog.take_link(id)?);
@@ -348,6 +367,23 @@ impl PolicyProbes {
         }
         Ok(())
     }
+
+    /// Detaches the policy programs `needed` says the policy in force does not
+    /// check, so an action no rule or default applies to costs nothing.
+    fn detach(&mut self, needed: [bool; 3]) {
+        for (link, needed) in self.hooks.iter_mut().zip(needed) {
+            if !needed {
+                *link = None;
+            }
+        }
+    }
+}
+
+/// A new settings map holding `config`.
+fn settings(config: &Config) -> Result<ConfigMap> {
+    let mut map = ConfigMap::create(1, 0)?;
+    map.set(0, to_array(config.as_bytes())?, 0)?;
+    Ok(map)
 }
 
 /// `bytes` as the fixed-size array a map takes.
@@ -386,6 +422,9 @@ fn take_map(ebpf: &mut Ebpf, name: &str) -> Result<aya::maps::Map> {
 mod tests {
     use super::*;
     use aya_obj::Object;
+    use aya_obj::generated::bpf_map_type::{
+        BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_ARRAY_OF_MAPS, BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE,
+    };
 
     // The wire layout is checked against creche-wire at build time (build.rs
     // generates C static assertions), so a mismatch fails the build.
@@ -417,7 +456,6 @@ mod tests {
             "policy_scratch",
             "policy_busy",
             "path_hashes",
-            "policy_scope",
             "path_buf",
         ] {
             assert!(object.maps.contains_key(map), "missing map {map}");
@@ -427,5 +465,49 @@ mod tests {
             "object has no BTF, so no CO-RE relocations"
         );
         assert_eq!(object.license.to_str().unwrap(), "Dual BSD/GPL");
+    }
+
+    #[test]
+    fn policy_maps_take_the_maps_apply_makes() {
+        // The kernel takes an inner map only when it matches the one the
+        // object declares in type, sizes, entries and flags.
+        let object = Object::parse(object()).unwrap();
+        let inner = |name: &str| {
+            let outer = &object.maps[name];
+            assert_eq!(outer.map_type(), BPF_MAP_TYPE_ARRAY_OF_MAPS as u32);
+            assert_eq!(outer.max_entries(), 2, "{name}");
+            let m = outer.inner().unwrap();
+            (
+                m.map_type(),
+                m.key_size() as usize,
+                m.value_size() as usize,
+                m.max_entries(),
+                m.map_flags(),
+            )
+        };
+        assert_eq!(
+            inner("policy"),
+            (BPF_MAP_TYPE_ARRAY as u32, 4, size_of::<Config>(), 1, 0)
+        );
+        assert_eq!(
+            inner("policy_paths"),
+            (
+                BPF_MAP_TYPE_HASH as u32,
+                size_of::<PathKey>(),
+                size_of::<PathValue>(),
+                MAX_RULES,
+                NO_PREALLOC
+            )
+        );
+        assert_eq!(
+            inner("policy_nets"),
+            (
+                BPF_MAP_TYPE_LPM_TRIE as u32,
+                size_of::<Key<NetData>>(),
+                size_of::<NetValue>(),
+                MAX_RULES,
+                NO_PREALLOC
+            )
+        );
     }
 }
