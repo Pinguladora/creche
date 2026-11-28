@@ -1,9 +1,18 @@
 //! Loading and attaching the BPF programs.
 
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
 use anyhow::{Context as _, Result, anyhow};
-use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
+use aya::maps::lpm_trie::{Key, LpmTrie};
+use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
+use aya::programs::lsm::LsmLink;
+use aya::programs::tp_btf::BtfTracePointLink;
 use aya::programs::{BtfTracePoint, FEntry, Lsm, Program};
 use aya::{Btf, Ebpf, EbpfLoader};
+use creche_observer::policy::{Compiled, Config, NetData};
+use zerocopy::IntoBytes as _;
 
 /// Byte buffer with an alignment the ELF parser can rely on.
 #[repr(C, align(32))]
@@ -30,6 +39,25 @@ const FENTRIES: [(&str, &str); 2] = [
     ("on_connect", "tcp_connect"),
     ("on_open", "security_file_open"),
 ];
+
+/// Policy hooks (ADR 0021): program name and LSM hook.
+const POLICY_LSM: [(&str, &str); 3] = [
+    ("policy_exec", "bprm_check_security"),
+    ("policy_open", "file_open"),
+    ("policy_connect", "socket_connect"),
+];
+
+/// Notes the policy scope's id when the scope is created after the policy.
+const POLICY_MKDIR: (&str, &str) = ("policy_mkdir", "cgroup_mkdir");
+
+/// The policy maps, and the links of the policy programs while attached.
+struct PolicyProbes {
+    config: Array<MapData, [u8; size_of::<Config>()]>,
+    paths: HashMap<MapData, [u8; 16], [u8; 8]>,
+    nets: LpmTrie<MapData, NetData, [u8; 8]>,
+    hooks: Vec<LsmLink>,
+    mkdir: Option<BtfTracePointLink>,
+}
 
 /// How far the programs go, for measuring where the overhead comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +94,8 @@ pub struct Probes {
     pub process_only: bool,
     /// Connects to the guarded port the guard has seen, when it is attached.
     guard_seen: Option<Array<MapData, u64>>,
+    /// The policy programs and maps, when the kernel loaded them.
+    policy: Option<PolicyProbes>,
 }
 
 impl Probes {
@@ -126,6 +156,11 @@ impl Probes {
             None
         };
 
+        let policy = load_policy(&mut ebpf, &btf)
+            .inspect_err(|e| {
+                eprintln!("creche-observer: policy unavailable ({e:#}), taking no policy");
+            })
+            .ok();
         let events = RingBuf::try_from(take_map(&mut ebpf, "events")?)?;
         let drops = PerCpuArray::try_from(take_map(&mut ebpf, "drops")?)?;
         let epoch = Array::try_from(take_map(&mut ebpf, "epoch")?)?;
@@ -136,7 +171,74 @@ impl Probes {
             epoch,
             process_only,
             guard_seen,
+            policy,
         })
+    }
+
+    /// Whether the kernel loaded the policy programs, so a policy can be taken.
+    #[must_use]
+    pub const fn takes_policy(&self) -> bool {
+        self.policy.is_some()
+    }
+
+    /// Puts `compiled` in force, the policy programs attached only while it has
+    /// something to check. `cgroup_root` is where the scope is looked up.
+    ///
+    /// The maps are refilled while the old policy is off, so for that moment
+    /// nothing is checked. Enforcing needs an atomic swap first.
+    ///
+    /// # Errors
+    ///
+    /// When the policy programs are not loaded, or a map or attach fails. The
+    /// policy is then off.
+    pub fn apply(&mut self, compiled: &Compiled, cgroup_root: &Path) -> Result<()> {
+        let Self { ebpf, policy, .. } = self;
+        let p = policy
+            .as_mut()
+            .ok_or_else(|| anyhow!("the policy programs are not loaded"))?;
+        let mut off = compiled.config;
+        off.active = 0;
+        p.config.set(0, to_array(off.as_bytes())?, 0)?;
+        if compiled.is_empty() {
+            p.hooks.clear();
+            p.mkdir = None;
+            return Ok(());
+        }
+        let keys: Vec<_> = p.paths.keys().collect::<Result<_, _>>()?;
+        for key in keys {
+            p.paths.remove(&key)?;
+        }
+        let keys: Vec<_> = p.nets.keys().collect::<Result<_, _>>()?;
+        for key in keys {
+            p.nets.remove(&key)?;
+        }
+        for (key, value) in &compiled.paths {
+            p.paths
+                .insert(to_array(key.as_bytes())?, to_array(value.as_bytes())?, 0)?;
+        }
+        for (bits, data, value) in &compiled.nets {
+            p.nets
+                .insert(&Key::new(*bits, *data), to_array(value.as_bytes())?, 0)?;
+        }
+        let scope_id = |config: &Config| {
+            let scope = config
+                .scope
+                .get(..config.scope_len as usize)
+                .unwrap_or_default();
+            let scope = std::str::from_utf8(scope).unwrap_or_default();
+            fs::metadata(cgroup_root.join(scope.trim_start_matches('/'))).map_or(0, |m| m.ino())
+        };
+        p.attach(ebpf)?;
+        let mut on = compiled.config;
+        on.scope_id = scope_id(&on);
+        p.config.set(0, to_array(on.as_bytes())?, 0)?;
+        // The scope may have been made between the lookup and the write, its
+        // id then noted by neither.
+        if on.scope_id == 0 && p.config.get(&0, 0)?.first_chunk() == Some(&[0; 8]) {
+            on.scope_id = scope_id(&on);
+            p.config.set(0, to_array(on.as_bytes())?, 0)?;
+        }
+        Ok(())
     }
 
     /// Whether only this process can connect to the host on the guarded port:
@@ -191,6 +293,52 @@ impl Probes {
     }
 }
 
+/// Loads the policy programs, unattached, and takes their maps.
+fn load_policy(ebpf: &mut Ebpf, btf: &Btf) -> Result<PolicyProbes> {
+    for (name, hook) in POLICY_LSM {
+        let prog: &mut Lsm = program(ebpf, name)?.try_into()?;
+        prog.load(hook, btf)
+            .with_context(|| format!("loading {name}"))?;
+    }
+    let (name, tracepoint) = POLICY_MKDIR;
+    let prog: &mut BtfTracePoint = program(ebpf, name)?.try_into()?;
+    prog.load(tracepoint, btf)
+        .with_context(|| format!("loading {name}"))?;
+    Ok(PolicyProbes {
+        config: Array::try_from(take_map(ebpf, "policy")?)?,
+        paths: HashMap::try_from(take_map(ebpf, "policy_paths")?)?,
+        nets: LpmTrie::try_from(take_map(ebpf, "policy_nets")?)?,
+        hooks: Vec::new(),
+        mkdir: None,
+    })
+}
+
+impl PolicyProbes {
+    /// Attaches the policy programs, if they are not attached.
+    fn attach(&mut self, ebpf: &mut Ebpf) -> Result<()> {
+        if self.hooks.is_empty() {
+            for (name, _) in POLICY_LSM {
+                let prog: &mut Lsm = program(ebpf, name)?.try_into()?;
+                let id = prog.attach()?;
+                self.hooks.push(prog.take_link(id)?);
+            }
+        }
+        if self.mkdir.is_none() {
+            let prog: &mut BtfTracePoint = program(ebpf, POLICY_MKDIR.0)?.try_into()?;
+            let id = prog.attach()?;
+            self.mkdir = Some(prog.take_link(id)?);
+        }
+        Ok(())
+    }
+}
+
+/// `bytes` as the fixed-size array a map takes.
+fn to_array<const N: usize>(bytes: &[u8]) -> Result<&[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("{} bytes where a map takes {N}", bytes.len()))
+}
+
 /// Attaches the vsock guard. Whether it attached.
 fn guard(ebpf: &mut Ebpf, btf: &Btf) -> bool {
     let attached = program(ebpf, "guard_connect")
@@ -231,7 +379,8 @@ mod tests {
             .iter()
             .chain(&FENTRIES)
             .map(|(name, _)| *name)
-            .chain(["guard_connect"])
+            .chain(["guard_connect", POLICY_MKDIR.0])
+            .chain(POLICY_LSM.iter().map(|(name, _)| *name))
         {
             assert!(object.programs.contains_key(name), "missing program {name}");
         }
@@ -243,6 +392,11 @@ mod tests {
             "sent",
             "epoch",
             "guard_seen",
+            "policy",
+            "policy_paths",
+            "policy_nets",
+            "verdict_seen",
+            "policy_scratch",
         ] {
             assert!(object.maps.contains_key(map), "missing map {map}");
         }

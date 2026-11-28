@@ -11,16 +11,17 @@ mod bpf;
 mod metrics;
 mod output;
 
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use creche_wire::policy::{POLICY_APPLIED_LEN, PolicyAppliedRecord};
 use creche_wire::{
     HEARTBEAT_LEN, HELLO_LEN, Header, HeartbeatRecord, HelloFlags, HelloRecord, Kind,
-    MAX_RECORD_LEN, VERSION, peek_cgroup_id,
+    MAX_RECORD_LEN, VERSION, decode, peek_cgroup_id,
 };
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
@@ -30,6 +31,7 @@ use crate::bpf::{Probes, Stage};
 use crate::output::{Output, Target};
 use creche_observer::cgroups::{CGROUP_ROOT, Cgroups};
 use creche_observer::context;
+use creche_observer::policy::Assembler;
 use creche_observer::queue::RecordQueue;
 
 /// Heartbeat period, also the longest the observer sleeps when idle.
@@ -138,13 +140,7 @@ fn run(args: &Args) -> Result<()> {
         .context("enabling BPF run-time stats")?;
 
     let pid = std::process::id();
-    let mut flags = HelloFlags::default();
-    if args.dedup {
-        flags = flags.with(HelloFlags::DEDUP);
-    }
-    if probes.process_only {
-        flags = flags.with(HelloFlags::PROCESS_ONLY);
-    }
+    let flags = hello_flags(args, &probes);
     // Built on each new connection, after the guard has had the chance to see
     // the observer's own connect.
     let hello = |guarded: bool| HelloRecord {
@@ -165,6 +161,7 @@ fn run(args: &Args) -> Result<()> {
     let mut queue = RecordQueue::new(QUEUE_CAPACITY);
     let mut cgroups = Cgroups::new(CGROUP_ROOT);
     let mut output = Output::new(args.target);
+    let mut inbound = Inbound::default();
     eprintln!("creche-observer: ready");
 
     let mut next_beat = Instant::now();
@@ -235,6 +232,7 @@ fn run(args: &Args) -> Result<()> {
             probes.resync_tasks()?;
         }
         output.flush(&mut queue);
+        inbound.take(&epoll, &mut output, &mut probes, &mut queue, pid)?;
         // Records may have been lost, task and cgroup records among them.
         if queue.dropped_bytes() != dropped {
             dropped = queue.dropped_bytes();
@@ -242,6 +240,109 @@ fn run(args: &Args) -> Result<()> {
             probes.resync_tasks()?;
         }
     }
+}
+
+/// The configuration the hello reports, but the guard, judged per connection.
+fn hello_flags(args: &Args, probes: &Probes) -> HelloFlags {
+    [
+        (args.dedup, HelloFlags::DEDUP),
+        (probes.process_only, HelloFlags::PROCESS_ONLY),
+        (probes.takes_policy(), HelloFlags::POLICY),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .fold(HelloFlags::default(), |flags, (_, flag)| flags.with(flag))
+}
+
+/// What the host sends: the bytes not taken yet, the policy its records are
+/// building, and the connection waited on.
+#[derive(Default)]
+struct Inbound {
+    inbox: Vec<u8>,
+    assembler: Assembler,
+    watched: Option<RawFd>,
+}
+
+impl Inbound {
+    /// Waits on a new connection too, starting over on what it sends, then
+    /// takes what the host sent.
+    fn take(
+        &mut self,
+        epoll: &Epoll,
+        output: &mut Output,
+        probes: &mut Probes,
+        queue: &mut RecordQueue,
+        pid: u32,
+    ) -> Result<()> {
+        let fd = output.fd().map(|fd| fd.as_raw_fd());
+        if fd != self.watched {
+            self.inbox.clear();
+            self.assembler = Assembler::default();
+            if let Some(conn) = output.fd() {
+                epoll.add(conn, EpollEvent::new(EpollFlags::EPOLLIN, 1))?;
+            }
+            self.watched = fd;
+        }
+        output.receive(&mut self.inbox);
+        take_policy(
+            &mut self.inbox,
+            &mut self.assembler,
+            probes,
+            queue,
+            output,
+            pid,
+        );
+        Ok(())
+    }
+}
+
+/// Takes the whole records in `inbox` from the host: rules and the policy
+/// record that ends them. A policy put in force is confirmed by its digest. A
+/// record that does not decode drops the connection.
+fn take_policy(
+    inbox: &mut Vec<u8>,
+    assembler: &mut Assembler,
+    probes: &mut Probes,
+    queue: &mut RecordQueue,
+    output: &mut Output,
+    pid: u32,
+) {
+    let mut taken = 0;
+    while let Some(rest) = inbox.get(taken..) {
+        let (record, len) = match decode(rest) {
+            Ok(Some(found)) => found,
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("creche-observer: dropping the connection, the host sent {e}");
+                output.drop_connection();
+                inbox.clear();
+                *assembler = Assembler::default();
+                return;
+            }
+        };
+        let bytes = rest.get(..len).unwrap_or_default();
+        taken += len;
+        match assembler.push(&record, bytes) {
+            Ok(Some(policy)) => match probes.apply(&policy, Path::new(CGROUP_ROOT)) {
+                Ok(()) => {
+                    let applied = PolicyAppliedRecord {
+                        header: Header::for_observer(
+                            Kind::PolicyApplied,
+                            POLICY_APPLIED_LEN,
+                            pid,
+                            metrics::boottime_ns(),
+                        ),
+                        digest: policy.digest,
+                    };
+                    let _counted = queue.push_control(applied.as_bytes());
+                }
+                Err(e) => eprintln!("creche-observer: policy not applied ({e:#})"),
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("creche-observer: policy dropped ({e:?})"),
+        }
+    }
+    inbox.drain(..taken);
 }
 
 /// Queues `record` from the ring buffer for the host, after a description of
