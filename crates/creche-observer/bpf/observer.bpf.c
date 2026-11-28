@@ -695,6 +695,40 @@ struct {
 	__type(value, struct scratch);
 } policy_scratch SEC(".maps");
 
+/* Whether a policy check on this CPU holds policy_scratch, path_buf and
+ * path_hashes. Programs run with migration disabled but may be preempted,
+ * sleepable ones most of all, and a task run next on the CPU must not reuse
+ * the buffers of a check it interrupted. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} policy_busy SEC(".maps");
+
+/* Takes the policy buffers of this CPU, or returns 0 when a preempted check
+ * holds them. The check skipped is counted as a lost record. Enforce mode
+ * will have to deny instead. */
+static __always_inline __u32 *policy_hold(void)
+{
+	__u32 zero = 0;
+	__u32 *busy = bpf_map_lookup_elem(&policy_busy, &zero);
+
+	if (!busy)
+		return 0;
+	if (__sync_val_compare_and_swap(busy, 0, 1)) {
+		count_drop();
+		return 0;
+	}
+	return busy;
+}
+
+/* Gives the buffers back, after every use of them. */
+static __always_inline void policy_release(__u32 *busy)
+{
+	__sync_fetch_and_and(busy, 0);
+}
+
 static __always_inline struct policy_cfg *policy_in_scope(void)
 {
 	__u32 zero = 0;
@@ -925,9 +959,9 @@ static __always_inline struct ev_verdict *verdict_scratch(void)
 	return bpf_map_lookup_elem(&policy_scratch, &zero);
 }
 
-static __always_inline int check_file(__u8 target, struct file *f)
+/* Checks f against c, holding the policy buffers. */
+static __always_inline int check_file_held(struct policy_cfg *c, __u8 target, struct file *f)
 {
-	struct policy_cfg *c = policy_in_scope();
 	struct rule_val *r = 0;
 	struct ev_verdict *e;
 	struct long_path *p;
@@ -936,13 +970,8 @@ static __always_inline int check_file(__u8 target, struct file *f)
 	__u16 rule;
 	long n, shown;
 
-	if (stage == STAGE_ATTACH || !c)
-		return 0;
-	if (!(c->path_targets & (1 << target)) && !c->default_deny)
-		return 0;
-	e = verdict_scratch();
 	p = bpf_map_lookup_elem(&path_buf, &zero);
-	if (!e || !p)
+	if (!p)
 		return 0;
 	n = bpf_d_path(&f->f_path, p->buf, LONG_PATH);
 	if (n >= 2 && n <= LONG_PATH) {
@@ -961,6 +990,9 @@ static __always_inline int check_file(__u8 target, struct file *f)
 	}
 	if (action == ACT_ALLOW)
 		return 0;
+	e = verdict_scratch();
+	if (!e)
+		return 0;
 	shown = n > PATH_LEN ? PATH_LEN : n;
 	/* The first PATH_LEN - 1 bytes, then a NUL. */
 	bpf_probe_read_kernel(e->path, (shown - 1) & (PATH_LEN - 1), p->buf);
@@ -975,6 +1007,24 @@ static __always_inline int check_file(__u8 target, struct file *f)
 	return decide(c, action, rule, e,
 		      f->f_inode->i_ino ^ ((__u64)f->f_inode->i_sb->s_dev << 40),
 		      __builtin_offsetof(struct ev_verdict, path) + shown);
+}
+
+static __always_inline int check_file(__u8 target, struct file *f)
+{
+	struct policy_cfg *c = policy_in_scope();
+	__u32 *held;
+	int verdict;
+
+	if (stage == STAGE_ATTACH || !c)
+		return 0;
+	if (!(c->path_targets & (1 << target)) && !c->default_deny)
+		return 0;
+	held = policy_hold();
+	if (!held)
+		return 0;
+	verdict = check_file_held(c, target, f);
+	policy_release(held);
+	return verdict;
 }
 
 /* BPF LSM hooks get their arguments, then the verdict of the LSMs before them.
@@ -1031,27 +1081,17 @@ static __always_inline void port_rule(struct net_rule *r, __u16 port, __u8 *acti
 	}
 }
 
-SEC("lsm/socket_connect")
-int policy_connect(__u64 *ctx)
+/* Checks a connect to address, of family, against c, holding the policy
+ * buffers. */
+static __always_inline int check_connect_held(struct policy_cfg *c, __u16 family, void *address,
+					      int addrlen)
 {
-	void *address = (void *)ctx[1];
-	int addrlen = (int)ctx[2];
-	int verdict = (int)ctx[3];
-	struct policy_cfg *c;
 	struct net_key k = {};
 	struct ev_verdict *e;
 	__u64 lo, hi;
-	__u16 family = 0;
 	__u8 action;
 	__u16 rule;
 
-	if (verdict)
-		return verdict;
-	c = policy_in_scope();
-	if (stage == STAGE_ATTACH || !c || (!c->net_rules && !c->default_deny))
-		return 0;
-	if (addrlen < (int)sizeof(family) || bpf_probe_read_kernel(&family, sizeof(family), address))
-		return 0;
 	e = verdict_scratch();
 	if (!e)
 		return 0;
@@ -1104,6 +1144,31 @@ int policy_connect(__u64 *ctx)
 		      __builtin_offsetof(struct ev_verdict, path));
 }
 
+SEC("lsm/socket_connect")
+int policy_connect(__u64 *ctx)
+{
+	void *address = (void *)ctx[1];
+	int addrlen = (int)ctx[2];
+	int verdict = (int)ctx[3];
+	struct policy_cfg *c;
+	__u16 family = 0;
+	__u32 *held;
+
+	if (verdict)
+		return verdict;
+	c = policy_in_scope();
+	if (stage == STAGE_ATTACH || !c || (!c->net_rules && !c->default_deny))
+		return 0;
+	if (addrlen < (int)sizeof(family) || bpf_probe_read_kernel(&family, sizeof(family), address))
+		return 0;
+	held = policy_hold();
+	if (!held)
+		return 0;
+	verdict = check_connect_held(c, family, address, addrlen);
+	policy_release(held);
+	return verdict;
+}
+
 /* Notes the scope's id whenever it is created, before any process can enter
  * it: after the policy arrived, or again after it was removed. */
 SEC("tp_btf/cgroup_mkdir")
@@ -1114,19 +1179,20 @@ int policy_mkdir(__u64 *ctx)
 	__u32 zero = 0;
 	struct policy_cfg *c = bpf_map_lookup_elem(&policy, &zero);
 	__u64 *scope = bpf_map_lookup_elem(&policy_scope, &zero);
-	struct ev_verdict *e = verdict_scratch();
+	/* On the stack: a preempted check may hold the policy buffers. */
+	char seen[POLICY_SCOPE_LEN];
 	long n;
 
 	/* Also when the scope is made again: its id is new. */
-	if (!c || !scope || !e || cg->level != (int)c->scope_level)
+	if (!c || !scope || cg->level != (int)c->scope_level)
 		return 0;
-	n = bpf_probe_read_kernel_str(e->path, POLICY_SCOPE_LEN, path);
+	n = bpf_probe_read_kernel_str(seen, POLICY_SCOPE_LEN, path);
 	if (n != (long)c->scope_len + 1)
 		return 0;
 	for (int i = 0; i < POLICY_SCOPE_LEN; i++) {
 		if (i >= (int)c->scope_len)
 			break;
-		if (e->path[i] != c->scope[i])
+		if (seen[i] != c->scope[i])
 			return 0;
 	}
 	*scope = cg->kn->id;

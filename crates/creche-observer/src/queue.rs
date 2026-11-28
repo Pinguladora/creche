@@ -92,6 +92,18 @@ impl RecordQueue {
         true
     }
 
+    /// Counts `len` bytes as dropped, for a record given up before queueing.
+    pub fn lost(&mut self, len: usize) {
+        self.dropped_bytes = self.dropped_bytes.saturating_add(len as u64);
+    }
+
+    /// Whether a control record of `len` bytes fits, without counting
+    /// anything as dropped (see [`Self::push_control`]).
+    #[must_use]
+    pub fn fits_control(&self, len: usize) -> bool {
+        self.queued_bytes().saturating_add(len) <= self.capacity.saturating_add(CONTROL_ROOM)
+    }
+
     /// Whether `len` more bytes fit, without counting anything as dropped.
     #[must_use]
     pub fn fits(&self, len: usize) -> bool {
@@ -336,9 +348,14 @@ mod tests {
         for _ in 0..beats {
             assert!(q.push_control(&rec(64, 5)));
         }
+        let full = q.dropped_bytes();
+        assert!(!q.fits_control(64));
+        assert!(q.fits_control(100 + CONTROL_ROOM - q.queued_bytes()));
+        assert_eq!(q.dropped_bytes(), full);
         assert!(!q.push_control(&rec(64, 6)));
         assert!(!q.push_control(&rec(15, 6)[..14]));
-        assert_eq!(q.dropped_bytes(), 16 + 16 + 64 + 14);
+        q.lost(7);
+        assert_eq!(q.dropped_bytes(), 16 + 16 + 64 + 14 + 7);
     }
 
     #[test]

@@ -415,6 +415,7 @@ mod tests {
             "policy_nets",
             "verdict_seen",
             "policy_scratch",
+            "policy_busy",
             "path_hashes",
             "policy_scope",
             "path_buf",

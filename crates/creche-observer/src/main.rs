@@ -235,6 +235,8 @@ fn run(args: &Args) -> Result<()> {
         }
         output.flush(&mut queue);
         inbound.take(&epoll, &mut output, &mut probes, &mut queue, pid)?;
+        // A policy's answer goes out now, not after the next wait.
+        output.flush(&mut queue);
         // Records may have been lost, task and cgroup records among them.
         if queue.dropped_bytes() != dropped {
             dropped = queue.dropped_bytes();
@@ -257,13 +259,46 @@ fn hello_flags(args: &Args, probes: &Probes) -> HelloFlags {
 }
 
 /// What the host sends: the bytes not taken yet, the policy its records are
-/// building, and the connection waited on.
+/// building, the answers to policies the queue had no room for yet, and the
+/// connection waited on.
 #[derive(Default)]
 struct Inbound {
     inbox: Vec<u8>,
     assembler: Assembler,
+    answers: Answers,
     /// The connection generation taken from, see [`Output::generation`].
     watched: u64,
+}
+
+/// Answers to policies, applied or refused, in order, kept until the queue
+/// takes them: the host retries a policy only on an answer.
+#[derive(Default)]
+struct Answers(std::collections::VecDeque<Vec<u8>>);
+
+impl Answers {
+    /// Most answers kept. The host sends a policy at a time, so there are
+    /// few. Past this, the oldest is counted as dropped.
+    const KEPT: usize = 8;
+
+    fn push(&mut self, queue: &mut RecordQueue, answer: &[u8]) {
+        if self.0.len() == Self::KEPT
+            && let Some(oldest) = self.0.pop_front()
+        {
+            queue.lost(oldest.len());
+        }
+        self.0.push_back(answer.to_vec());
+        self.queue(queue);
+    }
+
+    /// Moves the answers the queue has room for into it, in order.
+    fn queue(&mut self, queue: &mut RecordQueue) {
+        while let Some(answer) = self.0.front()
+            && queue.fits_control(answer.len())
+        {
+            let _queued = queue.push_control(answer);
+            self.0.pop_front();
+        }
+    }
 }
 
 impl Inbound {
@@ -278,22 +313,18 @@ impl Inbound {
         pid: u32,
     ) -> Result<()> {
         if output.generation() != self.watched {
+            // Answers belong to the connection: the host sends its policy again.
             self.inbox.clear();
             self.assembler = Assembler::default();
+            self.answers = Answers::default();
             if let Some(conn) = output.fd() {
                 epoll.add(conn, EpollEvent::new(EpollFlags::EPOLLIN, 1))?;
             }
             self.watched = output.generation();
         }
+        self.answers.queue(queue);
         output.receive(&mut self.inbox);
-        take_policy(
-            &mut self.inbox,
-            &mut self.assembler,
-            probes,
-            queue,
-            output,
-            pid,
-        );
+        take_policy(self, probes, queue, output, pid);
         Ok(())
     }
 }
@@ -302,8 +333,12 @@ impl Inbound {
 /// record that ends them. A policy put in force is confirmed by its digest. A
 /// record that does not decode drops the connection.
 fn take_policy(
-    inbox: &mut Vec<u8>,
-    assembler: &mut Assembler,
+    Inbound {
+        inbox,
+        assembler,
+        answers,
+        ..
+    }: &mut Inbound,
     probes: &mut Probes,
     queue: &mut RecordQueue,
     output: &mut Output,
@@ -336,17 +371,17 @@ fn take_policy(
                         ),
                         digest: policy.digest,
                     };
-                    let _counted = queue.push_control(applied.as_bytes());
+                    answers.push(queue, applied.as_bytes());
                 }
                 Err(e) => {
                     eprintln!("creche-observer: policy not applied ({e:#})");
-                    refuse(queue, pid, policy.digest, Refusal::NotApplied);
+                    refuse(answers, queue, pid, policy.digest, Refusal::NotApplied);
                 }
             },
             Ok(None) => {}
             Err(refused) => {
                 eprintln!("creche-observer: policy refused ({:?})", refused.error);
-                refuse(queue, pid, refused.digest, refused.error.refusal());
+                refuse(answers, queue, pid, refused.digest, refused.error.refusal());
             }
         }
     }
@@ -354,7 +389,13 @@ fn take_policy(
 }
 
 /// Tells the host a policy was not put in force, and why.
-fn refuse(queue: &mut RecordQueue, pid: u32, digest: [u8; 32], reason: Refusal) {
+fn refuse(
+    answers: &mut Answers,
+    queue: &mut RecordQueue,
+    pid: u32,
+    digest: [u8; 32],
+    reason: Refusal,
+) {
     let refused = PolicyRefusedRecord {
         header: Header::for_observer(
             Kind::PolicyRefused,
@@ -366,7 +407,7 @@ fn refuse(queue: &mut RecordQueue, pid: u32, digest: [u8; 32], reason: Refusal) 
         reason: reason.code(),
         reserved: [0; 6],
     };
-    let _counted = queue.push_control(refused.as_bytes());
+    answers.push(queue, refused.as_bytes());
 }
 
 /// Queues `record` from the ring buffer for the host, after a description of
@@ -429,4 +470,46 @@ fn restore_context(queue: &mut RecordQueue, cgroups: &mut Cgroups, pid: u32) {
         Path::new("/proc"),
         Path::new(CGROUP_ROOT),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(n: u8) -> Vec<u8> {
+        PolicyRefusedRecord {
+            header: Header::for_observer(Kind::PolicyRefused, POLICY_REFUSED_LEN, 1, 2),
+            digest: [n; 32],
+            reason: Refusal::NotApplied.code(),
+            reserved: [0; 6],
+        }
+        .as_bytes()
+        .to_vec()
+    }
+
+    #[test]
+    fn answers_wait_for_room_in_order_and_only_the_oldest_past_the_limit_are_lost() {
+        let mut queue = RecordQueue::new(0);
+        let mut answers = Answers::default();
+        // A queue past its control room keeps every answer waiting.
+        let filler =
+            vec![answer(0); creche_observer::queue::CONTROL_ROOM / answer(0).len()].concat();
+        for record in filler.chunks(answer(0).len()) {
+            assert!(queue.push_control(record));
+        }
+        for n in 1..=u8::try_from(Answers::KEPT).unwrap() + 2 {
+            answers.push(&mut queue, &answer(n));
+        }
+        assert_eq!(queue.dropped_bytes(), 2 * answer(0).len() as u64);
+        let mut out = Vec::new();
+        queue.flush(&mut out).unwrap();
+        answers.queue(&mut queue);
+        out.clear();
+        queue.flush(&mut out).unwrap();
+        let want: Vec<u8> = (3..=u8::try_from(Answers::KEPT).unwrap() + 2)
+            .flat_map(answer)
+            .collect();
+        assert_eq!(out, want);
+        assert!(answers.0.is_empty());
+    }
 }

@@ -311,9 +311,12 @@ impl Assembler {
             port_lo: 0,
             port_hi: 0,
         };
-        if rule.action == Action::Deny {
-            self.deny_targets |= 1 << rule.target.code();
-        }
+        // Only a rule kept can deny, so only one marks its target.
+        let deny = if rule.action == Action::Deny {
+            1 << rule.target.code()
+        } else {
+            0
+        };
         match rule.matcher {
             Matcher::Path(path) => {
                 // Rule paths are shorter than PATH_LEN (creche-wire checks it).
@@ -324,6 +327,7 @@ impl Assembler {
                 let len = u16::try_from(path.len()).unwrap_or(u16::MAX);
                 match self.paths.entry(path_key(rule.target, path)) {
                     Entry::Vacant(slot) => {
+                        self.deny_targets |= deny;
                         slot.insert(PathValue {
                             rule: value,
                             len,
@@ -347,6 +351,7 @@ impl Assembler {
                 port_hi,
             } => {
                 // In rule order: the first range holding a port decides.
+                self.deny_targets |= deny;
                 self.nets
                     .entry(net_key(addr, prefix_bits))
                     .or_default()
@@ -631,6 +636,8 @@ mod tests {
             ),
             (1, 0, 1, 0b110, 1)
         );
+        // The exec deny rule lost to the first rule for its path.
+        assert_eq!(c.deny_targets, 1 << Target::Open.code());
         assert_eq!((c.scope_level, c.scope_len), (1, 15));
         assert_eq!(&c.scope[..16], b"/kubepods.slice\0");
         assert!(!compiled.is_empty());
