@@ -14,6 +14,7 @@ examine_globs = [
     "crates/creche-sink/src/guard.rs",
     "crates/creche-sink/src/otlp.rs",
     "crates/creche-sink/src/peer.rs",
+    "crates/creche-sink/src/policy.rs",
     "crates/creche-sink/src/k8s.rs",
     "crates/creche-observer/src/cgroups.rs",
     "crates/creche-observer/src/context.rs",
@@ -28,4 +29,7 @@ exclude_re = [
   # MAX_RESPONSE only caps the memory a response takes: the status line comes
   # first and is read whatever the cap. Its line, to update when it moves.
   'creche-sink/src/otlp\.rs:41:32: replace \* with \+',
+  # At exactly MAX_FILES files, > or >= only decides whether a note goes to
+  # stderr: the truncation keeps them all either way.
+  'creche-sink/src/policy\.rs:\d+:\d+: replace > with (>=|==) in Policies::load',
 ]

@@ -216,9 +216,10 @@ pub fn render(
     render_judged(origin, record, task, cgroup, None, observed_ns, seq, out);
 }
 
-/// [`render`], with the sink's verdict on a hello's guard claim (see
-/// [`crate::guard`]) when it has one. A hello whose claim the sink does not take
-/// says `creche.observer.guarded: false` and `creche.observer.guard_claimed: true`.
+/// [`render`], with the sink's verdict on the record when it has one: on a
+/// hello's guard claim (see [`crate::guard`]), or on whether a confirmed policy
+/// is one the sink sent. A hello whose claim the sink does not take says
+/// `creche.observer.guarded: false` and `creche.observer.guard_claimed: true`.
 #[expect(
     clippy::too_many_arguments,
     reason = "render's arguments plus the verdict, all needed per line"
@@ -228,7 +229,7 @@ pub fn render_judged(
     record: &Record<'_>,
     task: Option<&TaskInfo>,
     cgroup: Option<&Cgroup>,
-    guarded: Option<bool>,
+    judged: Option<bool>,
     observed_ns: u64,
     seq: u64,
     out: &mut Vec<u8>,
@@ -291,19 +292,7 @@ pub fn render_judged(
             line.str(key!("network.transport"), "tcp");
         }
         Body::OpenWrite { path } => line.bytes(key!("file.path"), path),
-        Body::Hello { version, flags } => {
-            line.num(key!("creche.wire.version"), version);
-            line.num(key!("creche.observer.flags"), flags.bits());
-            let claimed = flags.contains(HelloFlags::GUARDED);
-            let guarded = guarded.unwrap_or(claimed);
-            line.raw(
-                key!("creche.observer.guarded"),
-                if guarded { "true" } else { "false" },
-            );
-            if claimed && !guarded {
-                line.raw(key!("creche.observer.guard_claimed"), "true");
-            }
-        }
+        Body::Hello { version, flags } => hello_fields(&mut line, version, flags, judged),
         Body::Heartbeat(hb) => {
             line.num(key!("creche.observer.ringbuf_drops"), hb.ringbuf_drops);
             line.num(key!("creche.observer.sent_bytes"), hb.sent_bytes);
@@ -324,7 +313,7 @@ pub fn render_judged(
                 .extend_from_slice(&Cgroup::new(path, owner_uid, labels).json);
         }
         Body::Verdict(_) | Body::PolicyApplied { .. } | Body::PolicyRefused { .. } => {
-            policy_fields(&mut line, &record.body);
+            policy_fields(&mut line, &record.body, judged);
         }
         // Policy records go from the host to the guest. A stream holding one
         // is refused before it is rendered.
@@ -340,11 +329,17 @@ pub fn render_judged(
     line.end();
 }
 
-/// The fields of a verdict, or of a policy the observer applied or refused.
-fn policy_fields(line: &mut Line<'_>, body: &Body<'_>) {
+/// The fields of a verdict, or of a policy the observer applied or refused,
+/// with whether the sink sent it when it knows.
+fn policy_fields(line: &mut Line<'_>, body: &Body<'_>, judged: Option<bool>) {
     match *body {
         Body::Verdict(verdict) => verdict_fields(line, &verdict),
-        Body::PolicyApplied { digest } => line.hex(key!("creche.policy.digest"), &digest),
+        Body::PolicyApplied { digest } => {
+            line.hex(key!("creche.policy.digest"), &digest);
+            if let Some(sent) = judged {
+                line.raw(key!("creche.policy.sent"), json_bool(sent));
+            }
+        }
         Body::PolicyRefused { digest, reason } => {
             line.hex(key!("creche.policy.digest"), &digest);
             match Refusal::from_code(reason) {
@@ -354,6 +349,22 @@ fn policy_fields(line: &mut Line<'_>, body: &Body<'_>) {
         }
         _ => {}
     }
+}
+
+/// A hello's version and flags, and whether the sink takes its guard claim.
+fn hello_fields(line: &mut Line<'_>, version: u32, flags: HelloFlags, judged: Option<bool>) {
+    line.num(key!("creche.wire.version"), version);
+    line.num(key!("creche.observer.flags"), flags.bits());
+    let claimed = flags.contains(HelloFlags::GUARDED);
+    let guarded = judged.unwrap_or(claimed);
+    line.raw(key!("creche.observer.guarded"), json_bool(guarded));
+    if claimed && !guarded {
+        line.raw(key!("creche.observer.guard_claimed"), "true");
+    }
+}
+
+const fn json_bool(b: bool) -> &'static str {
+    if b { "true" } else { "false" }
 }
 
 /// What a policy did, or would have done, to the process in the line.

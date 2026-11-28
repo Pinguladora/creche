@@ -159,6 +159,7 @@ creche-sink --spiffe-socket /run/spire/agent.sock   # sign every stream with the
 creche-sink --verify out.jsonl --bundle bundle.pem --spiffe-id spiffe://example.org/creche-sink
 creche-sink --verify out.jsonl --bundle bundle.pem --spiffe-id 'spiffe://example.org/creche-sink/{node}' --nodes nodes.txt
 creche-sink --otlp http://127.0.0.1:4317 > archive.jsonl   # export to a node collector, keep an archive
+creche-sink --policies /etc/creche/policies   # send each observer its sandbox's policy (audit mode only for now)
 ```
 
 ## Output
@@ -209,6 +210,28 @@ the pipelines they already feed.
   connections are `creche.sink.refused` lines, outside any stream, with the peer
   and `creche.sink.refusal`. The chain proves integrity only as far as its
   checkpoints are kept out of reach, for example shipped to a second store.
+- **Policy** (`--policies DIR`, ADR 0021, audit mode only so far): each `.json`
+  file in DIR selects sandboxes by namespace and pod name, or by sandbox id, and
+  lists rules that allow, deny or audit executing files, opening them and
+  connecting to networks, for the processes under a cgroup scope (see
+  `crates/creche-sink/src/policy.rs` for the format). The sink sends the
+  selected policy after the observer's hello, again when the file changes, and
+  a sandbox no file selects an empty one. More than one file selecting a sandbox
+  sends no new one, and a sandbox no file selects any more keeps the policy it
+  has. Until DIR is read once in full, no sandbox gets a policy. A policy the
+  observer could not put in force is sent again after 1 s, doubling up to 60 s.
+  Only root or the sink's user may be able to write DIR or a policy file, or
+  it is not read. Unknown keys, enforce mode (until a policy can be replaced
+  atomically) and prefix rules of more than 32 different lengths are refused.
+  The observer confirms each policy in a `creche.policy.applied` line with its
+  SHA-256 digest. `creche.policy.sent` says whether the digest is one of the
+  last policies the sink sent on that connection. It is only in live JSON from a
+  sink sending policies, not in raw output or a decoded capture, and a missing
+  field or a `false` for a long-gone policy does not prove the sink never sent
+  it. The observer then reports what it would refuse, or audits, in
+  `creche.policy.verdict` lines with the rule that matched. A policy it does not
+  take is a `creche.policy.refused` line with `creche.policy.refusal` saying
+  why. Nothing is refused yet.
 - **Signed streams** (`--spiffe-socket PATH`): the sink takes its X.509-SVID from
   the SPIFFE Workload API. Each stream starts with a fresh P-256 key whose public
   half (`creche.audit.key`) the SVID signs (`creche.audit.key_sig`, with the SVID
