@@ -40,14 +40,18 @@ static long (*bpf_ringbuf_output)(void *ringbuf, void *data, __u64 size,
 				  __u64 flags) = (void *)BPF_FUNC_ringbuf_output;
 static __u64 (*bpf_ringbuf_query)(void *ringbuf, __u64 flags) = (void *)BPF_FUNC_ringbuf_query;
 static void *(*bpf_get_current_task_btf)(void) = (void *)BPF_FUNC_get_current_task_btf;
+static __u64 (*bpf_get_current_ancestor_cgroup_id)(int level) = (void *)BPF_FUNC_get_current_ancestor_cgroup_id;
+static long (*bpf_loop)(__u32 nr_loops, void *callback_fn, void *callback_ctx, __u64 flags) = (void *)BPF_FUNC_loop;
 
 /* Kernel types, partial (see above). */
 struct kernfs_node {
 	const char *name;
+	__u64 id;
 } CO_RE;
 
 struct cgroup {
 	struct kernfs_node *kn;
+	int level;
 } CO_RE;
 
 struct css_set {
@@ -70,17 +74,22 @@ struct task_struct {
 	struct css_set *cgroups;
 } CO_RE;
 
+struct file;
+
 struct linux_binprm {
 	const char *filename;
+	struct file *file;
 } CO_RE;
 
 struct super_block {
 	unsigned long s_magic;
+	__u32 s_dev;
 } CO_RE;
 
 struct inode {
 	unsigned short i_mode;
 	struct super_block *i_sb;
+	unsigned long i_ino;
 } CO_RE;
 
 /* A name's hash and length, read together. The kernel nests them in anonymous

@@ -23,6 +23,7 @@ aya.workspace = true
 lexopt.workspace = true
 nix = { workspace = true, features = ["event", "feature", "resource", "socket", "time"] }
 rustix.workspace = true
+sha2.workspace = true
 zerocopy.workspace = true
 
 [build-dependencies]

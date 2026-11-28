@@ -2,11 +2,18 @@
 
 use std::fs::File;
 use std::io::{self, Stdout, Write};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
+use nix::errno::Errno;
+use nix::sys::socket::{
+    AddressFamily, MsgFlags, SockFlag, SockType, VsockAddr, connect, recv, socket,
+};
 
 use creche_observer::queue::RecordQueue;
+
+/// Most bytes kept from the host before they are taken: a policy's records
+/// come in whole, so the rest waits in the socket.
+const INBOX_LIMIT: usize = 1 << 20;
 
 /// The host's context id on the vsock bus.
 const VMADDR_CID_HOST: u32 = 2;
@@ -45,7 +52,9 @@ impl Write for Conn {
 pub struct Output {
     target: Target,
     conn: Option<Conn>,
-    connected_before: bool,
+    /// Connections made so far, so a new one is told from the last even when
+    /// it reuses its descriptor number.
+    generation: u64,
 }
 
 impl Output {
@@ -55,7 +64,7 @@ impl Output {
         Self {
             target,
             conn: None,
-            connected_before: false,
+            generation: 0,
         }
     }
 
@@ -73,9 +82,15 @@ impl Output {
         if self.conn.is_none() {
             return false;
         }
-        let reconnected = self.connected_before;
-        self.connected_before = true;
+        let reconnected = self.generation > 0;
+        self.generation = self.generation.saturating_add(1);
         reconnected
+    }
+
+    /// Which connection this is: a new one has a new generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Sends the queued records, when connected. A failed connection is
@@ -86,6 +101,46 @@ impl Output {
         {
             self.conn = None;
         }
+    }
+
+    /// The connection's descriptor, to wait on for what the host sends.
+    #[must_use]
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        match &self.conn {
+            Some(Conn::Vsock(f)) => Some(f.as_fd()),
+            _ => None,
+        }
+    }
+
+    /// Appends to `inbox` what the host sent, without waiting. A connection
+    /// the host closed, or that failed, is dropped.
+    pub fn receive(&mut self, inbox: &mut Vec<u8>) {
+        let Some(Conn::Vsock(f)) = &self.conn else {
+            return;
+        };
+        let fd = f.as_raw_fd();
+        let mut chunk = [0; 16 * 1024];
+        while inbox.len() < INBOX_LIMIT {
+            match recv(fd, &mut chunk, MsgFlags::MSG_DONTWAIT) {
+                Ok(0) => {
+                    // The host closed the connection.
+                    self.conn = None;
+                    return;
+                }
+                Ok(n) => inbox.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                Err(Errno::EINTR) => {}
+                Err(Errno::EAGAIN) => return,
+                Err(_) => {
+                    self.conn = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Drops the connection, the host having sent what it should not.
+    pub fn drop_connection(&mut self) {
+        self.conn = None;
     }
 
     fn connect<H: AsRef<[u8]>>(&self, hello: impl FnOnce() -> H) -> io::Result<Conn> {

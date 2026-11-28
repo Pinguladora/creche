@@ -265,6 +265,7 @@ dependencies = [
  "nix",
  "proptest",
  "rustix",
+ "sha2",
  "tempfile",
  "zerocopy",
 ]
