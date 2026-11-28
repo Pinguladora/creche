@@ -2,6 +2,7 @@
 
 use std::io::Write as _;
 
+use creche_wire::policy::{Outcome, Target, Verdict};
 use creche_wire::{Body, HelloFlags, Kind, Labels, Record};
 
 use crate::k8s::{Pod, Unresolved};
@@ -322,6 +323,11 @@ pub fn render_judged(
             line.out
                 .extend_from_slice(&Cgroup::new(path, owner_uid, labels).json);
         }
+        Body::Verdict(verdict) => verdict_fields(&mut line, &verdict),
+        Body::PolicyApplied { digest } => line.hex(key!("creche.policy.digest"), &digest),
+        // Policy records go from the host to the guest. A stream holding one
+        // is refused before it is rendered.
+        Body::Rule(_) | Body::Policy(_) => line.num(key!("creche.record.kind"), h.kind),
         Body::Unknown { body } => {
             line.num(key!("creche.record.kind"), h.kind);
             line.num(
@@ -331,6 +337,35 @@ pub fn render_judged(
         }
     }
     line.end();
+}
+
+/// What a policy did, or would have done, to the process in the line.
+fn verdict_fields(line: &mut Line<'_>, v: &Verdict<'_>) {
+    let target = match v.target {
+        Target::Exec => "exec",
+        Target::Open => "open",
+        Target::Connect => "connect",
+    };
+    let outcome = match v.outcome {
+        Outcome::Refused => "refused",
+        Outcome::WouldRefuse => "would_refuse",
+        Outcome::Audited => "audited",
+    };
+    line.str(key!("creche.policy.target"), target);
+    line.str(key!("creche.policy.outcome"), outcome);
+    match v.rule {
+        Some(rule) => line.num(key!("creche.policy.rule"), rule),
+        None => line.str(key!("creche.policy.rule"), "default"),
+    }
+    if v.target == Target::Connect {
+        match v.addr {
+            Some(addr) => line.display(key!("destination.address"), addr),
+            None => line.raw(key!("destination.address"), "null"),
+        }
+        line.num(key!("destination.port"), v.port);
+    } else {
+        line.bytes(key!("file.path"), v.path);
+    }
 }
 
 fn event_name(code: u16) -> &'static str {
@@ -344,7 +379,9 @@ fn event_name(code: u16) -> &'static str {
         Some(Kind::Hello) => "creche.observer.hello",
         Some(Kind::Heartbeat) => "creche.observer.heartbeat",
         Some(Kind::Cgroup) => "creche.cgroup.context",
-        None => "creche.unknown",
+        Some(Kind::Verdict) => "creche.policy.verdict",
+        Some(Kind::PolicyApplied) => "creche.policy.applied",
+        Some(Kind::Rule | Kind::Policy) | None => "creche.unknown",
     }
 }
 
@@ -416,6 +453,20 @@ impl<'a> Line<'a> {
     fn display(&mut self, key: &[u8], value: impl std::fmt::Display) {
         self.out.extend_from_slice(key);
         let _ = write!(self.out, "\"{value}\"");
+    }
+
+    /// Bytes as a quoted lowercase hex string.
+    fn hex(&mut self, key: &[u8], value: &[u8]) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        self.out.extend_from_slice(key);
+        self.out.push(b'"');
+        for byte in value {
+            for nibble in [byte >> 4, byte & 0xf] {
+                self.out
+                    .push(DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'0'));
+            }
+        }
+        self.out.push(b'"');
     }
 
     fn raw(&mut self, key: &[u8], json: &str) {
@@ -681,6 +732,66 @@ mod tests {
         );
         assert_eq!(v.get("destination.address"), Some(&serde_json::Value::Null));
         assert!(v.get("network.type").is_none());
+    }
+
+    #[test]
+    fn verdict_and_applied_lines_say_what_the_policy_did() {
+        use creche_wire::policy::{Outcome, Target, Verdict};
+        let v = rendered(
+            Kind::Verdict,
+            Body::Verdict(Verdict {
+                target: Target::Exec,
+                outcome: Outcome::WouldRefuse,
+                rule: None,
+                path: b"/tmp/x",
+                addr: None,
+                port: 0,
+            }),
+        );
+        assert_eq!(v["event.name"], "creche.policy.verdict");
+        assert_eq!(
+            (
+                &v["creche.policy.target"],
+                &v["creche.policy.outcome"],
+                &v["creche.policy.rule"],
+                &v["file.path"]
+            ),
+            (
+                &"exec".into(),
+                &"would_refuse".into(),
+                &"default".into(),
+                &"/tmp/x".into()
+            )
+        );
+        let v = rendered(
+            Kind::Verdict,
+            Body::Verdict(Verdict {
+                target: Target::Connect,
+                outcome: Outcome::Refused,
+                rule: Some(3),
+                path: b"",
+                addr: Some("10.0.0.1".parse().unwrap()),
+                port: 443,
+            }),
+        );
+        assert_eq!(
+            (
+                &v["creche.policy.rule"],
+                &v["destination.address"],
+                &v["destination.port"]
+            ),
+            (&3.into(), &"10.0.0.1".into(), &443.into())
+        );
+        assert!(v.get("file.path").is_none());
+        let mut digest = [0; 32];
+        digest[0] = 0xab;
+        digest[31] = 0x01;
+        let v = rendered(Kind::PolicyApplied, Body::PolicyApplied { digest });
+        assert_eq!(v["event.name"], "creche.policy.applied");
+        assert_eq!(
+            v["creche.policy.digest"],
+            format!("ab{}01", "00".repeat(30))
+        );
     }
 
     #[test]

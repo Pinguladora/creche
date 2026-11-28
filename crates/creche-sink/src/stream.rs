@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use creche_wire::{Body, DecodeError, HelloFlags, Record, Records};
+use creche_wire::{Body, DecodeError, HelloFlags, Kind, Record, Records};
 
 use crate::audit::Chain;
 use crate::guard::{self, Guard};
@@ -334,7 +334,9 @@ fn render_all(
 ) -> Result<usize, DecodeError> {
     let mut records = Records::new(buf);
     for record in &mut records {
-        let record = record.inspect_err(|_| opened(state, false))?;
+        let record = record
+            .and_then(from_guest)
+            .inspect_err(|_| opened(state, false))?;
         opened(state, matches!(record.body, Body::Hello { .. }));
         let pid = record.header.pid;
         match record.body {
@@ -389,10 +391,22 @@ fn render_all(
 /// Validates the complete records in `buf`, writes them as one frame (see
 /// [`Format::Raw`]) and returns the bytes they took. Writes nothing when no
 /// record is complete yet.
+/// `record`, unless it is a kind only the host sends: a guest sending one is
+/// corrupt.
+fn from_guest(record: Record<'_>) -> Result<Record<'_>, DecodeError> {
+    match record.body {
+        Body::Rule(_) | Body::Policy(_) => Err(DecodeError::BadField {
+            kind: Kind::from_code(record.header.kind).unwrap_or(Kind::Policy),
+            len: record.header.len,
+        }),
+        _ => Ok(record),
+    }
+}
+
 fn frame_all(buf: &[u8], sandbox: &str, out: &mut Vec<u8>) -> Result<usize, DecodeError> {
     let mut records = Records::new(buf);
     for record in &mut records {
-        record?;
+        record.and_then(from_guest)?;
     }
     let used = records.consumed();
     if used > 0 {
@@ -454,6 +468,32 @@ mod tests {
         d.feed_at(&rec[10..], &"sb".into(), 7, &mut out).unwrap();
         assert_eq!(d.pending(), 0);
         assert_ne!(out, b"");
+    }
+
+    #[test]
+    fn a_guest_sending_policy_records_is_corrupt() {
+        use creche_wire::policy::{Action, Matcher, Rule, Target, encode_rule};
+        let mut rule = [0; creche_wire::MAX_RECORD_LEN];
+        let len = encode_rule(
+            &Rule {
+                action: Action::Allow,
+                target: Target::Exec,
+                matcher: Matcher::Path(b"/bin/sh"),
+            },
+            &mut rule,
+        )
+        .unwrap();
+        for format in [Format::Json, Format::Raw] {
+            let mut out = Vec::new();
+            assert!(matches!(
+                StreamDecoder::new(format).feed_at(&rule[..len], &"sb".into(), 7, &mut out),
+                Err(DecodeError::BadField {
+                    kind: Kind::Rule,
+                    ..
+                })
+            ));
+            assert_eq!(out, b"");
+        }
     }
 
     #[test]
