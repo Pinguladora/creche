@@ -11,14 +11,16 @@ mod bpf;
 mod metrics;
 mod output;
 
-use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
+use std::os::fd::AsFd as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use creche_wire::policy::{POLICY_APPLIED_LEN, PolicyAppliedRecord};
+use creche_wire::policy::{
+    POLICY_APPLIED_LEN, POLICY_REFUSED_LEN, PolicyAppliedRecord, PolicyRefusedRecord, Refusal,
+};
 use creche_wire::{
     HEARTBEAT_LEN, HELLO_LEN, Header, HeartbeatRecord, HelloFlags, HelloRecord, Kind,
     MAX_RECORD_LEN, VERSION, decode, peek_cgroup_id,
@@ -260,7 +262,8 @@ fn hello_flags(args: &Args, probes: &Probes) -> HelloFlags {
 struct Inbound {
     inbox: Vec<u8>,
     assembler: Assembler,
-    watched: Option<RawFd>,
+    /// The connection generation taken from, see [`Output::generation`].
+    watched: u64,
 }
 
 impl Inbound {
@@ -274,14 +277,13 @@ impl Inbound {
         queue: &mut RecordQueue,
         pid: u32,
     ) -> Result<()> {
-        let fd = output.fd().map(|fd| fd.as_raw_fd());
-        if fd != self.watched {
+        if output.generation() != self.watched {
             self.inbox.clear();
             self.assembler = Assembler::default();
             if let Some(conn) = output.fd() {
                 epoll.add(conn, EpollEvent::new(EpollFlags::EPOLLIN, 1))?;
             }
-            self.watched = fd;
+            self.watched = output.generation();
         }
         output.receive(&mut self.inbox);
         take_policy(
@@ -336,13 +338,35 @@ fn take_policy(
                     };
                     let _counted = queue.push_control(applied.as_bytes());
                 }
-                Err(e) => eprintln!("creche-observer: policy not applied ({e:#})"),
+                Err(e) => {
+                    eprintln!("creche-observer: policy not applied ({e:#})");
+                    refuse(queue, pid, policy.digest, Refusal::NotApplied);
+                }
             },
             Ok(None) => {}
-            Err(e) => eprintln!("creche-observer: policy dropped ({e:?})"),
+            Err(refused) => {
+                eprintln!("creche-observer: policy refused ({:?})", refused.error);
+                refuse(queue, pid, refused.digest, refused.error.refusal());
+            }
         }
     }
     inbox.drain(..taken);
+}
+
+/// Tells the host a policy was not put in force, and why.
+fn refuse(queue: &mut RecordQueue, pid: u32, digest: [u8; 32], reason: Refusal) {
+    let refused = PolicyRefusedRecord {
+        header: Header::for_observer(
+            Kind::PolicyRefused,
+            POLICY_REFUSED_LEN,
+            pid,
+            metrics::boottime_ns(),
+        ),
+        digest,
+        reason: reason.code(),
+        reserved: [0; 6],
+    };
+    let _counted = queue.push_control(refused.as_bytes());
 }
 
 /// Queues `record` from the ring buffer for the host, after a description of

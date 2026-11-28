@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::net::IpAddr;
 
 use creche_wire::PATH_LEN;
-use creche_wire::policy::{Action, MAX_RULES, Matcher, Mode, Policy, Rule, Target};
+use creche_wire::policy::{Action, MAX_RULES, Matcher, Mode, Policy, Refusal, Rule, Target};
 use creche_wire::{Body, Record};
 use sha2::{Digest as _, Sha256};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
@@ -17,7 +17,7 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout};
 /// Longest scope path the BPF side compares, NUL excluded.
 pub const SCOPE_LEN: usize = 255;
 /// Most distinct prefix rule lengths: the BPF side looks a path up at each.
-pub const PREFIX_LENS: usize = 32;
+pub const PREFIX_LENS: usize = creche_wire::policy::MAX_PREFIX_LENGTHS;
 /// Rule index the BPF side reports for the policy's default.
 pub const DEFAULT_RULE: u16 = u16::MAX;
 
@@ -102,6 +102,39 @@ pub struct PathValue {
     pub path: [u8; PATH_LEN],
 }
 
+/// Port ranges kept with a network: its own, then those of the broader
+/// networks around it, most specific first.
+pub const NET_RANGES: usize = 16;
+
+/// A port range of a network rule, with what it does.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, IntoBytes, KnownLayout, Immutable)]
+pub struct PortRange {
+    /// Lowest port.
+    pub lo: u16,
+    /// Highest port.
+    pub hi: u16,
+    /// Index of the rule.
+    pub rule: u16,
+    /// See [`Action`].
+    pub action: u8,
+    /// Zero.
+    pub pad: u8,
+}
+
+/// A network's map value: the port ranges the BPF side checks in order, the
+/// first holding the port deciding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoBytes, KnownLayout, Immutable)]
+pub struct NetValue {
+    /// Ranges used.
+    pub count: u8,
+    /// Zero.
+    pub pad: [u8; 7],
+    /// The ranges.
+    pub ranges: [PortRange; NET_RANGES],
+}
+
 /// Data of a network rule's LPM trie key: the IP version, then the address.
 pub type NetData = [u8; 20];
 
@@ -109,8 +142,6 @@ pub type NetData = [u8; 20];
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoBytes, KnownLayout, Immutable)]
 pub struct Config {
-    /// cgroup id of the scope, 0 until it exists.
-    pub scope_id: u64,
     /// Depth of the scope below the cgroup root.
     pub scope_level: u32,
     /// Bytes of `scope`, NUL excluded.
@@ -125,8 +156,10 @@ pub struct Config {
     pub path_targets: u8,
     /// 1 when there are network rules.
     pub net_rules: u8,
+    /// A bit per [`Target`] code with a deny rule.
+    pub deny_targets: u8,
     /// Zero.
-    pub pad: [u8; 3],
+    pub pad: [u8; 2],
     /// The scope's path from the cgroup root, NUL-padded.
     pub scope: [u8; SCOPE_LEN + 1],
     /// The lengths of the prefix rules, longest first, then zeros.
@@ -138,7 +171,8 @@ pub struct Config {
 const _: () = assert!(size_of::<PathKey>() == 16);
 const _: () = assert!(size_of::<RuleValue>() == 8);
 const _: () = assert!(size_of::<PathValue>() == 272);
-const _: () = assert!(size_of::<Config>() == 376);
+const _: () = assert!(size_of::<Config>() == 368);
+const _: () = assert!(size_of::<NetValue>() == 136);
 
 /// A policy ready for the maps.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,8 +183,8 @@ pub struct Compiled {
     pub config: Config,
     /// Path rules.
     pub paths: Vec<(PathKey, PathValue)>,
-    /// Network rules: prefix length in bits, key data, value.
-    pub nets: Vec<(u32, NetData, RuleValue)>,
+    /// Networks: prefix length in bits, key data, port ranges.
+    pub nets: Vec<(u32, NetData, NetValue)>,
 }
 
 impl Compiled {
@@ -190,8 +224,41 @@ pub enum PolicyError {
     ScopeTooLong,
     /// The prefix rules have more than [`PREFIX_LENS`] distinct lengths.
     TooManyPrefixLengths,
+    /// Two different paths of one target hash alike.
+    HashCollision,
+    /// A network keeps more than [`NET_RANGES`] port ranges.
+    TooManyPortRanges,
+    /// Enforce mode, refused until a policy can be replaced atomically.
+    EnforceUnsupported,
     /// A record the host does not send.
     Unexpected(u16),
+}
+
+impl PolicyError {
+    /// How the host is told.
+    #[must_use]
+    pub const fn refusal(&self) -> Refusal {
+        match self {
+            Self::TooManyRules => Refusal::TooManyRules,
+            Self::RuleCount { .. } => Refusal::RuleCount,
+            Self::ScopeTooLong => Refusal::ScopeTooLong,
+            Self::TooManyPrefixLengths => Refusal::TooManyPrefixLengths,
+            Self::HashCollision => Refusal::HashCollision,
+            Self::TooManyPortRanges => Refusal::TooManyPortRanges,
+            Self::EnforceUnsupported => Refusal::EnforceUnsupported,
+            Self::Unexpected(_) => Refusal::UnexpectedRecord,
+        }
+    }
+}
+
+/// A policy the observer did not take: why, and the digest of the records
+/// received, as far as they went.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// Why.
+    pub error: PolicyError,
+    /// SHA-256 of the records received.
+    pub digest: [u8; 32],
 }
 
 /// Collects rule records until the policy record that ends them.
@@ -200,7 +267,8 @@ pub struct Assembler {
     hasher: Sha256,
     rules: u32,
     paths: HashMap<PathKey, PathValue>,
-    nets: HashMap<(u32, NetData), RuleValue>,
+    nets: HashMap<(u32, NetData), Vec<PortRange>>,
+    deny_targets: u8,
 }
 
 impl Assembler {
@@ -211,16 +279,16 @@ impl Assembler {
     ///
     /// A [`PolicyError`] when the records do not make a policy. What was
     /// collected is dropped, and the next record starts a new policy.
-    pub fn push(
-        &mut self,
-        record: &Record<'_>,
-        bytes: &[u8],
-    ) -> Result<Option<Compiled>, PolicyError> {
+    pub fn push(&mut self, record: &Record<'_>, bytes: &[u8]) -> Result<Option<Compiled>, Refused> {
         let result = match record.body {
             Body::Rule(rule) => self.rule(&rule, bytes).map(|()| None),
             Body::Policy(policy) => self.finish(&policy, bytes).map(Some),
             _ => Err(PolicyError::Unexpected(record.header.kind)),
         };
+        let result = result.map_err(|error| Refused {
+            error,
+            digest: self.hasher.clone().finalize().into(),
+        });
         if !matches!(result, Ok(None)) {
             *self = Self::default();
         }
@@ -234,28 +302,40 @@ impl Assembler {
         self.hasher.update(bytes);
         let index = u16::try_from(self.rules).map_err(|_| PolicyError::TooManyRules)?;
         self.rules = self.rules.saturating_add(1);
-        let mut value = RuleValue {
+        let value = RuleValue {
             action: rule.action.code(),
             pad: 0,
             rule: index,
             port_lo: 0,
             port_hi: 0,
         };
-        // The first rule for a key wins.
+        if rule.action == Action::Deny {
+            self.deny_targets |= 1 << rule.target.code();
+        }
         match rule.matcher {
             Matcher::Path(path) => {
-                if let Entry::Vacant(slot) = self.paths.entry(path_key(rule.target, path)) {
-                    // Rule paths are shorter than PATH_LEN (creche-wire checks it).
-                    let mut stored = [0; PATH_LEN];
-                    if let Some(dst) = stored.get_mut(..path.len()) {
-                        dst.copy_from_slice(path);
+                // Rule paths are shorter than PATH_LEN (creche-wire checks it).
+                let mut stored = [0; PATH_LEN];
+                if let Some(dst) = stored.get_mut(..path.len()) {
+                    dst.copy_from_slice(path);
+                }
+                let len = u16::try_from(path.len()).unwrap_or(u16::MAX);
+                match self.paths.entry(path_key(rule.target, path)) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(PathValue {
+                            rule: value,
+                            len,
+                            pad: [0; 6],
+                            path: stored,
+                        });
                     }
-                    slot.insert(PathValue {
-                        rule: value,
-                        len: u16::try_from(path.len()).unwrap_or(u16::MAX),
-                        pad: [0; 6],
-                        path: stored,
-                    });
+                    // The first rule for a path wins. Another path with the
+                    // same key could never match, so the policy is refused.
+                    Entry::Occupied(first) => {
+                        if first.get().len != len || first.get().path != stored {
+                            return Err(PolicyError::HashCollision);
+                        }
+                    }
                 }
             }
             Matcher::Net {
@@ -264,10 +344,17 @@ impl Assembler {
                 port_lo,
                 port_hi,
             } => {
-                (value.port_lo, value.port_hi) = (port_lo, port_hi);
-                if let Entry::Vacant(slot) = self.nets.entry(net_key(addr, prefix_bits)) {
-                    slot.insert(value);
-                }
+                // In rule order: the first range holding a port decides.
+                self.nets
+                    .entry(net_key(addr, prefix_bits))
+                    .or_default()
+                    .push(PortRange {
+                        lo: port_lo,
+                        hi: port_hi,
+                        rule: index,
+                        action: rule.action.code(),
+                        pad: 0,
+                    });
             }
         }
         Ok(())
@@ -279,6 +366,9 @@ impl Assembler {
                 claimed: policy.rules,
                 sent: self.rules,
             });
+        }
+        if policy.mode == Mode::Enforce {
+            return Err(PolicyError::EnforceUnsupported);
         }
         let mut scope = [0; SCOPE_LEN + 1];
         scope
@@ -310,8 +400,8 @@ impl Assembler {
         let path_targets = self.paths.keys().fold(0_u8, |bits, k| {
             bits | 1_u8.checked_shl(k.target.into()).unwrap_or(0)
         });
+        let nets = inherited(&self.nets)?;
         let config = Config {
-            scope_id: 0,
             scope_level: scope_level(policy.scope),
             scope_len: u32::try_from(policy.scope.len()).unwrap_or(u32::MAX),
             active: 1,
@@ -319,15 +409,14 @@ impl Assembler {
             default_deny: u8::from(policy.default == Action::Deny),
             path_targets,
             net_rules: u8::from(!self.nets.is_empty()),
-            pad: [0; 3],
+            deny_targets: self.deny_targets,
+            pad: [0; 2],
             scope,
             prefix_lens,
             exact_lens,
         };
         let mut paths: Vec<_> = self.paths.drain().collect();
         paths.sort_by_key(|(_, v)| v.rule.rule);
-        let mut nets: Vec<_> = self.nets.drain().map(|((b, d), v)| (b, d, v)).collect();
-        nets.sort_by_key(|(_, _, v)| v.rule);
         Ok(Compiled {
             digest: std::mem::take(&mut self.hasher).finalize().into(),
             config,
@@ -349,8 +438,52 @@ pub fn path_key(target: Target, path: &[u8]) -> PathKey {
     }
 }
 
+/// The networks' map values: each network's own port ranges, then those of
+/// the broader networks around it, most specific first, so the one lookup the
+/// BPF side makes, which finds the most specific network, falls through to a
+/// broader rule on a port its own ranges miss.
+fn inherited(
+    nets: &HashMap<(u32, NetData), Vec<PortRange>>,
+) -> Result<Vec<(u32, NetData, NetValue)>, PolicyError> {
+    let mut by_specific: Vec<_> = nets.iter().collect();
+    by_specific.sort_by(|((a, _), _), ((b, _), _)| b.cmp(a));
+    let mut out: Vec<_> = nets
+        .iter()
+        .map(|(&(bits, data), own)| {
+            let around = by_specific
+                .iter()
+                .filter(|((b, d), _)| *b < bits && masked(data, *b) == *d)
+                .flat_map(|(_, ranges)| ranges.iter().copied());
+            let all: Vec<PortRange> = own.iter().copied().chain(around).collect();
+            let mut value = NetValue {
+                count: u8::try_from(all.len()).map_err(|_| PolicyError::TooManyPortRanges)?,
+                pad: [0; 7],
+                ranges: [PortRange::default(); NET_RANGES],
+            };
+            value
+                .ranges
+                .get_mut(..all.len())
+                .ok_or(PolicyError::TooManyPortRanges)?
+                .copy_from_slice(&all);
+            Ok((bits, data, value))
+        })
+        .collect::<Result<_, _>>()?;
+    out.sort_by_key(|(_, _, v)| v.ranges[0].rule);
+    Ok(out)
+}
+
+/// `data` with the bits past the first `bits` cleared.
+fn masked(mut data: NetData, bits: u32) -> NetData {
+    for (i, byte) in data.iter_mut().enumerate() {
+        let start = u32::try_from(i * 8).unwrap_or(u32::MAX);
+        let keep = bits.saturating_sub(start).min(8);
+        *byte &= !(0xff_u8.checked_shr(keep).unwrap_or(0));
+    }
+    data
+}
+
 /// The LPM trie key of a network: its prefix length in bits, counting the
-/// version byte, and its data.
+/// version byte, and its data, with the host bits cleared.
 #[must_use]
 pub fn net_key(addr: IpAddr, prefix_bits: u8) -> (u32, NetData) {
     let mut data = [0; 20];
@@ -362,7 +495,8 @@ pub fn net_key(addr: IpAddr, prefix_bits: u8) -> (u32, NetData) {
     if let Some(dst) = data.get_mut(1..=bytes.len()) {
         dst.copy_from_slice(bytes);
     }
-    (8 + u32::from(prefix_bits), data)
+    let bits = 8 + u32::from(prefix_bits);
+    (bits, masked(data, bits))
 }
 
 /// Depth of `path` below the cgroup root: `/` is 0, `/a/b` is 2.
@@ -379,7 +513,7 @@ mod tests {
 
     fn feed(asm: &mut Assembler, bytes: &[u8]) -> Result<Option<Compiled>, PolicyError> {
         let (record, _) = decode(bytes).unwrap().unwrap();
-        asm.push(&record, bytes)
+        asm.push(&record, bytes).map_err(|r| r.error)
     }
 
     fn rule(rule: &Rule<'_>) -> Vec<u8> {
@@ -479,7 +613,12 @@ mod tests {
         assert_eq!(compiled.config.exact_lens[..2], [0, 0b1000]);
         let (bits, data, value) = compiled.nets[0];
         assert_eq!((bits, &data[..5]), (16, &[4, 10, 0, 0, 0][..]));
-        assert_eq!((value.action, value.rule, value.port_lo), (2, 3, 443));
+        assert_eq!(value.count, 1);
+        let range = value.ranges[0];
+        assert_eq!(
+            (range.action, range.rule, range.lo, range.hi),
+            (2, 3, 443, 443)
+        );
         let c = compiled.config;
         assert_eq!(
             (
@@ -733,5 +872,114 @@ mod tests {
             feed(&mut asm, &policy(count, Action::Allow, b"/")),
             Err(PolicyError::TooManyPrefixLengths)
         );
+    }
+
+    fn net_rule(action: Action, net: &str, bits: u8, lo: u16, hi: u16) -> Vec<u8> {
+        rule(&Rule {
+            action,
+            target: Target::Connect,
+            matcher: Matcher::Net {
+                addr: net.parse().unwrap(),
+                prefix_bits: bits,
+                port_lo: lo,
+                port_hi: hi,
+            },
+        })
+    }
+
+    #[test]
+    fn networks_keep_every_port_range_and_inherit_broader_ones() {
+        let c = compiled(
+            &[
+                net_rule(Action::Deny, "10.0.0.0", 8, 0, u16::MAX),
+                net_rule(Action::Allow, "10.1.0.0", 16, 443, 443),
+                net_rule(Action::Deny, "10.1.0.0", 16, 22, 23),
+                // The same network as rule 0, written with host bits.
+                net_rule(Action::Allow, "10.9.9.9", 8, 80, 80),
+            ],
+            Action::Allow,
+        );
+        assert_eq!(c.nets.len(), 2);
+        let ranges = |bits: u32| {
+            let (_, _, v) = c.nets.iter().find(|(b, _, _)| *b == bits).unwrap();
+            v.ranges[..usize::from(v.count)]
+                .iter()
+                .map(|r| (r.lo, r.hi, r.action, r.rule))
+                .collect::<Vec<_>>()
+        };
+        // The /16 checks its own ranges in rule order, then the /8's.
+        assert_eq!(
+            ranges(8 + 16),
+            [
+                (443, 443, 0, 1),
+                (22, 23, 1, 2),
+                (0, u16::MAX, 1, 0),
+                (80, 80, 0, 3)
+            ]
+        );
+        assert_eq!(ranges(8 + 8), [(0, u16::MAX, 1, 0), (80, 80, 0, 3)]);
+        // Host bits are cleared in the key.
+        let (_, data, _) = c.nets.iter().find(|(b, _, _)| *b == 16).unwrap();
+        assert_eq!(data[..5], [4, 10, 0, 0, 0]);
+    }
+
+    #[test]
+    fn too_many_port_ranges_on_a_network_are_refused() {
+        let rules: Vec<_> = (0..=u16::try_from(NET_RANGES).unwrap())
+            .map(|p| net_rule(Action::Deny, "10.0.0.0", 8, p, p))
+            .collect();
+        let mut asm = Assembler::default();
+        for r in &rules {
+            assert_eq!(feed(&mut asm, r), Ok(None));
+        }
+        let count = u32::try_from(rules.len()).unwrap();
+        assert_eq!(
+            feed(&mut asm, &policy(count, Action::Allow, b"/")),
+            Err(PolicyError::TooManyPortRanges)
+        );
+    }
+
+    #[test]
+    fn colliding_rule_paths_and_enforce_mode_are_refused_with_a_digest() {
+        // Two paths that hash alike (found by search): a hit is checked byte
+        // for byte, so the second could never match.
+        let a = path(Action::Deny, Target::Open, b"/rules/xy/target");
+        let b = path(Action::Deny, Target::Open, b"/3sty89pyzuOV1PP");
+        assert_eq!(
+            path_hash(b"/rules/xy/target"),
+            path_hash(b"/3sty89pyzuOV1PP")
+        );
+        let mut asm = Assembler::default();
+        assert_eq!(feed(&mut asm, &a), Ok(None));
+        let (record, _) = decode(&b).unwrap().unwrap();
+        let refused = asm.push(&record, &b).unwrap_err();
+        assert_eq!(refused.error, PolicyError::HashCollision);
+        assert_eq!(refused.error.refusal(), Refusal::HashCollision);
+        // The digest covers what was received, the refused record included.
+        assert_eq!(
+            refused.digest,
+            <[u8; 32]>::from(Sha256::digest([a.clone(), b.clone()].concat()))
+        );
+        // The same path twice is a duplicate, not a collision.
+        assert_eq!(feed(&mut asm, &a), Ok(None));
+        assert_eq!(feed(&mut asm, &a), Ok(None));
+        let mut enforce = policy(2, Action::Allow, b"/");
+        enforce[std::mem::offset_of!(creche_wire::policy::PolicyPrefix, mode)] = 1;
+        assert_eq!(
+            feed(&mut asm, &enforce),
+            Err(PolicyError::EnforceUnsupported)
+        );
+    }
+
+    #[test]
+    fn deny_rules_are_marked_per_target() {
+        let c = compiled(
+            &[
+                path(Action::Deny, Target::Open, b"/etc/"),
+                path(Action::Audit, Target::Exec, b"/bin/"),
+            ],
+            Action::Allow,
+        );
+        assert_eq!(c.config.deny_targets, 1 << Target::Open.code());
     }
 }

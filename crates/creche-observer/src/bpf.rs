@@ -11,7 +11,7 @@ use aya::programs::lsm::LsmLink;
 use aya::programs::tp_btf::BtfTracePointLink;
 use aya::programs::{BtfTracePoint, FEntry, Lsm, Program};
 use aya::{Btf, Ebpf, EbpfLoader};
-use creche_observer::policy::{Compiled, Config, NetData, PathValue};
+use creche_observer::policy::{Compiled, Config, NetData, NetValue, PathValue};
 use zerocopy::IntoBytes as _;
 
 /// Byte buffer with an alignment the ELF parser can rely on.
@@ -54,7 +54,9 @@ const POLICY_MKDIR: (&str, &str) = ("policy_mkdir", "cgroup_mkdir");
 struct PolicyProbes {
     config: Array<MapData, [u8; size_of::<Config>()]>,
     paths: HashMap<MapData, [u8; 16], [u8; size_of::<PathValue>()]>,
-    nets: LpmTrie<MapData, NetData, [u8; 8]>,
+    nets: LpmTrie<MapData, NetData, [u8; size_of::<NetValue>()]>,
+    /// The scope cgroup's id, see `policy_scope` in the BPF object.
+    scope: Array<MapData, u64>,
     /// The links of the [`POLICY_LSM`] programs, in that order, while attached.
     hooks: [Option<LsmLink>; 3],
     mkdir: Option<BtfTracePointLink>,
@@ -197,9 +199,13 @@ impl Probes {
         let p = policy
             .as_mut()
             .ok_or_else(|| anyhow!("the policy programs are not loaded"))?;
+        // Off first, with the new scope, so policy_mkdir already looks for it.
+        // The scope's id is then cleared, and looked up last: a scope made in
+        // between is found by one or the other, never lost to a stale write.
         let mut off = compiled.config;
         off.active = 0;
         p.config.set(0, to_array(off.as_bytes())?, 0)?;
+        p.scope.set(0, &0, 0)?;
         if compiled.is_empty() {
             p.hooks = Default::default();
             p.mkdir = None;
@@ -221,23 +227,17 @@ impl Probes {
             p.nets
                 .insert(&Key::new(*bits, *data), to_array(value.as_bytes())?, 0)?;
         }
-        let scope_id = |config: &Config| {
-            let scope = config
-                .scope
-                .get(..config.scope_len as usize)
-                .unwrap_or_default();
-            let scope = std::str::from_utf8(scope).unwrap_or_default();
-            fs::metadata(cgroup_root.join(scope.trim_start_matches('/'))).map_or(0, |m| m.ino())
-        };
         p.attach(ebpf, compiled.hooks())?;
-        let mut on = compiled.config;
-        on.scope_id = scope_id(&on);
-        p.config.set(0, to_array(on.as_bytes())?, 0)?;
-        // The scope may have been made between the lookup and the write, its
-        // id then noted by neither.
-        if on.scope_id == 0 && p.config.get(&0, 0)?.first_chunk() == Some(&[0; 8]) {
-            on.scope_id = scope_id(&on);
-            p.config.set(0, to_array(on.as_bytes())?, 0)?;
+        p.config.set(0, to_array(compiled.config.as_bytes())?, 0)?;
+        let config = &compiled.config;
+        let scope = config
+            .scope
+            .get(..config.scope_len as usize)
+            .unwrap_or_default();
+        let scope = std::str::from_utf8(scope).unwrap_or_default();
+        // Only an id found is written: policy_mkdir may have written one.
+        if let Ok(meta) = fs::metadata(cgroup_root.join(scope.trim_start_matches('/'))) {
+            p.scope.set(0, &meta.ino(), 0)?;
         }
         Ok(())
     }
@@ -309,6 +309,7 @@ fn load_policy(ebpf: &mut Ebpf, btf: &Btf) -> Result<PolicyProbes> {
         config: Array::try_from(take_map(ebpf, "policy")?)?,
         paths: HashMap::try_from(take_map(ebpf, "policy_paths")?)?,
         nets: LpmTrie::try_from(take_map(ebpf, "policy_nets")?)?,
+        scope: Array::try_from(take_map(ebpf, "policy_scope")?)?,
         hooks: Default::default(),
         mkdir: None,
     })
@@ -404,6 +405,8 @@ mod tests {
             "verdict_seen",
             "policy_scratch",
             "path_hashes",
+            "policy_scope",
+            "path_buf",
         ] {
             assert!(object.maps.contains_key(map), "missing map {map}");
         }

@@ -52,7 +52,9 @@ impl Write for Conn {
 pub struct Output {
     target: Target,
     conn: Option<Conn>,
-    connected_before: bool,
+    /// Connections made so far, so a new one is told from the last even when
+    /// it reuses its descriptor number.
+    generation: u64,
 }
 
 impl Output {
@@ -62,7 +64,7 @@ impl Output {
         Self {
             target,
             conn: None,
-            connected_before: false,
+            generation: 0,
         }
     }
 
@@ -80,9 +82,15 @@ impl Output {
         if self.conn.is_none() {
             return false;
         }
-        let reconnected = self.connected_before;
-        self.connected_before = true;
+        let reconnected = self.generation > 0;
+        self.generation = self.generation.saturating_add(1);
         reconnected
+    }
+
+    /// Which connection this is: a new one has a new generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Sends the queued records, when connected. A failed connection is

@@ -552,13 +552,19 @@ int on_open(__u64 *ctx)
 #define OUT_WOULD_REFUSE 2
 #define OUT_AUDITED 3
 #define DEFAULT_RULE 0xffff
+#define UNRESOLVED_RULE 0xfffe
+/* Port ranges kept with a network rule: its own, then those of the broader
+ * networks around it, most specific first. */
+#define NET_RANGES 16
+/* Room to resolve a path. Rules hold at most PATH_LEN - 1 bytes, but a longer
+ * path may still start with a rule's prefix. */
+#define LONG_PATH 4096
 #define PREFIX_LENS 32
 #define HASH_SEED 0xcbf29ce484222325ULL
 #define PATH_WORDS (PATH_LEN / 8)
 
 /* Layouts shared with crates/creche-observer/src/policy.rs. */
 struct policy_cfg {
-	__u64 scope_id; /* 0 until the scope cgroup exists */
 	__u32 scope_level;
 	__u32 scope_len;
 	__u8 active;
@@ -566,7 +572,8 @@ struct policy_cfg {
 	__u8 default_deny;
 	__u8 path_targets; /* a bit per target with path rules */
 	__u8 net_rules;
-	__u8 pad[3];
+	__u8 deny_targets; /* a bit per target with a deny rule */
+	__u8 pad[2];
 	char scope[POLICY_SCOPE_LEN];
 	/* The lengths of the prefix rules, longest first, 0 after the last. */
 	__u16 prefix_lens[PREFIX_LENS];
@@ -618,13 +625,51 @@ struct {
 	__type(value, struct path_rule);
 } policy_paths SEC(".maps");
 
+/* A network rule's port ranges, each with its action and rule, checked in
+ * order: the first range holding the port decides. */
+struct port_range {
+	__u16 lo;
+	__u16 hi;
+	__u16 rule;
+	__u8 action;
+	__u8 pad;
+};
+
+struct net_rule {
+	__u8 count;
+	__u8 pad[7];
+	struct port_range ranges[NET_RANGES];
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, POLICY_RULES);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct net_key);
-	__type(value, struct rule_val);
+	__type(value, struct net_rule);
 } policy_nets SEC(".maps");
+
+/* The scope cgroup's id, 0 until it exists. Written by the observer when the
+ * scope exists as a policy arrives, and by policy_mkdir when it is made, or
+ * made again, later. Apart from the policy, so neither overwrites the other's. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} policy_scope SEC(".maps");
+
+/* Room to resolve a path into, before it is matched. */
+struct long_path {
+	char buf[LONG_PATH];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct long_path);
+} path_buf SEC(".maps");
 
 /* When a verdict was last reported, by process, target, rule and object. */
 struct verdict_key {
@@ -654,10 +699,11 @@ static __always_inline struct policy_cfg *policy_in_scope(void)
 {
 	__u32 zero = 0;
 	struct policy_cfg *c = bpf_map_lookup_elem(&policy, &zero);
+	__u64 *scope = bpf_map_lookup_elem(&policy_scope, &zero);
 
-	if (!c || !c->active || !c->scope_id)
+	if (!c || !scope || !c->active || !*scope)
 		return 0;
-	if (bpf_get_current_ancestor_cgroup_id(c->scope_level) != c->scope_id)
+	if (bpf_get_current_ancestor_cgroup_id(c->scope_level) != *scope)
 		return 0;
 	return c;
 }
@@ -681,17 +727,15 @@ static __always_inline void report(struct ev_verdict *e, __u64 what, __u64 len)
 	output(e, len);
 }
 
-/* Applies the action of the rule r matched (0 for none), or the policy's
- * default, to e, a verdict filled but for its rule and outcome. Returns the LSM
- * verdict. */
-static __always_inline int decide(struct policy_cfg *c, struct rule_val *r, struct ev_verdict *e,
-				  __u64 what, __u64 len)
+/* Applies action, of the rule at index rule, or DEFAULT_RULE or
+ * UNRESOLVED_RULE, to e, a verdict filled but for its rule and outcome.
+ * Returns the LSM verdict. */
+static __always_inline int decide(struct policy_cfg *c, __u8 action, __u16 rule,
+				  struct ev_verdict *e, __u64 what, __u64 len)
 {
-	__u8 action = r ? r->action : (c->default_deny ? ACT_DENY : ACT_ALLOW);
-
 	if (action == ACT_ALLOW)
 		return 0;
-	e->rule = r ? r->rule : DEFAULT_RULE;
+	e->rule = rule;
 	if (action == ACT_AUDIT)
 		e->outcome = OUT_AUDITED;
 	else
@@ -810,7 +854,7 @@ static __always_inline struct rule_val *rule_for(struct path_key *k, const char 
  * to the longest length that could match, once, and looked up only at those
  * lengths. Returns the rule, or 0. */
 static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 target,
-						   const char *path, long n)
+						   const char *path, long n, long whole_n)
 {
 	struct path_key k = { .target = target };
 	struct hash_walk w = { .path = path };
@@ -824,7 +868,8 @@ static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 ta
 
 	if (n < 2 || len > PATH_LEN - 1)
 		return 0;
-	whole = c->exact_lens[(len >> 3) & (PATH_LEN / 8 - 1)] & (1 << (len & 7));
+	/* A path cut to PATH_LEN - 1 bytes is longer than any whole-path rule. */
+	whole = whole_n == n && (c->exact_lens[(len >> 3) & (PATH_LEN / 8 - 1)] & (1 << (len & 7)));
 	if (whole) {
 		need = len;
 	} else {
@@ -883,32 +928,53 @@ static __always_inline struct ev_verdict *verdict_scratch(void)
 static __always_inline int check_file(__u8 target, struct file *f)
 {
 	struct policy_cfg *c = policy_in_scope();
-	struct rule_val *r;
+	struct rule_val *r = 0;
 	struct ev_verdict *e;
-	long n;
+	struct long_path *p;
+	__u32 zero = 0;
+	__u8 action;
+	__u16 rule;
+	long n, shown;
 
 	if (stage == STAGE_ATTACH || !c)
 		return 0;
 	if (!(c->path_targets & (1 << target)) && !c->default_deny)
 		return 0;
 	e = verdict_scratch();
-	if (!e)
+	p = bpf_map_lookup_elem(&path_buf, &zero);
+	if (!e || !p)
 		return 0;
-	n = bpf_d_path(&f->f_path, e->path, PATH_LEN);
-	if (n < 1 || n > PATH_LEN) {
-		e->path[0] = 0;
+	n = bpf_d_path(&f->f_path, p->buf, LONG_PATH);
+	if (n >= 2 && n <= LONG_PATH) {
+		/* Rules match within the first PATH_LEN - 1 bytes. A longer path
+		 * still starts with any prefix rule it falls under. */
+		r = match_path(c, target, p->buf, n > PATH_LEN ? PATH_LEN : n, n);
+		action = r ? r->action : (c->default_deny ? ACT_DENY : ACT_ALLOW);
+		rule = r ? r->rule : DEFAULT_RULE;
+	} else {
+		/* Unresolved: no rule can be matched, so it is denied wherever a
+		 * rule or the default could deny it. */
 		n = 1;
+		p->buf[0] = 0;
+		action = c->default_deny || (c->deny_targets & (1 << target)) ? ACT_DENY : ACT_ALLOW;
+		rule = UNRESOLVED_RULE;
 	}
-	r = match_path(c, target, e->path, n);
+	if (action == ACT_ALLOW)
+		return 0;
+	shown = n > PATH_LEN ? PATH_LEN : n;
+	/* The first PATH_LEN - 1 bytes, then a NUL. */
+	bpf_probe_read_kernel(e->path, (shown - 1) & (PATH_LEN - 1), p->buf);
+	e->path[(shown - 1) & (PATH_LEN - 1)] = 0;
 	fill_hdr(&e->hdr, EV_VERDICT, 0);
 	e->target = target;
 	e->family = 0;
 	e->port = 0;
 	__builtin_memset(e->addr, 0, sizeof(e->addr));
-	e->path_len = n;
+	e->path_len = shown;
 	/* Verdicts are rate-limited per file: its device and inode. */
-	return decide(c, r, e, f->f_inode->i_ino ^ ((__u64)f->f_inode->i_sb->s_dev << 40),
-		      __builtin_offsetof(struct ev_verdict, path) + n);
+	return decide(c, action, rule, e,
+		      f->f_inode->i_ino ^ ((__u64)f->f_inode->i_sb->s_dev << 40),
+		      __builtin_offsetof(struct ev_verdict, path) + shown);
 }
 
 /* BPF LSM hooks get their arguments, then the verdict of the LSMs before them.
@@ -957,9 +1023,12 @@ int policy_connect(__u64 *ctx)
 	int verdict = (int)ctx[3];
 	struct policy_cfg *c;
 	struct net_key k = {};
-	struct rule_val *r;
+	struct net_rule *r;
 	struct ev_verdict *e;
+	__u64 lo, hi;
 	__u16 family = 0;
+	__u8 action;
+	__u16 rule;
 
 	if (verdict)
 		return verdict;
@@ -993,19 +1062,43 @@ int policy_connect(__u64 *ctx)
 	}
 	k.data[0] = family == AF_INET ? 4 : 6;
 	__builtin_memcpy(k.data + 1, e->addr, sizeof(e->addr));
+	/* An IPv4-mapped IPv6 address reaches the IPv4 host: match IPv4 rules. */
+	if (family == AF_INET6 && !(e->addr[0] | e->addr[1] | e->addr[2] | e->addr[3] |
+				    e->addr[4] | e->addr[5] | e->addr[6] | e->addr[7] |
+				    e->addr[8] | e->addr[9]) &&
+	    e->addr[10] == 0xff && e->addr[11] == 0xff) {
+		__builtin_memset(k.data, 0, sizeof(k.data));
+		k.data[0] = 4;
+		__builtin_memcpy(k.data + 1, e->addr + 12, 4);
+		k.prefixlen = 8 + 32;
+	}
+	action = c->default_deny ? ACT_DENY : ACT_ALLOW;
+	rule = DEFAULT_RULE;
 	r = bpf_map_lookup_elem(&policy_nets, &k);
-	if (r && (e->port < r->port_lo || e->port > r->port_hi))
-		r = 0;
+	if (r) {
+		for (int i = 0; i < NET_RANGES; i++) {
+			if (i >= r->count)
+				break;
+			if (e->port >= r->ranges[i].lo && e->port <= r->ranges[i].hi) {
+				action = r->ranges[i].action;
+				rule = r->ranges[i].rule;
+				break;
+			}
+		}
+	}
 	fill_hdr(&e->hdr, EV_VERDICT, 0);
 	e->target = TGT_CONNECT;
 	e->family = family;
 	e->path_len = 0;
-	return decide(c, r, e, ((__u64)e->port << 48) ^ *(__u64 *)(k.data + 1) ^ *(__u64 *)(k.data + 9),
+	/* Rate-limited per destination; copied out to aligned words. */
+	__builtin_memcpy(&lo, e->addr, sizeof(lo));
+	__builtin_memcpy(&hi, e->addr + 8, sizeof(hi));
+	return decide(c, action, rule, e, ((__u64)e->port << 48) ^ lo ^ hi,
 		      __builtin_offsetof(struct ev_verdict, path));
 }
 
-/* Notes the scope's id when it is created after the policy arrived, before any
- * process can enter it. */
+/* Notes the scope's id whenever it is created, before any process can enter
+ * it: after the policy arrived, or again after it was removed. */
 SEC("tp_btf/cgroup_mkdir")
 int policy_mkdir(__u64 *ctx)
 {
@@ -1013,10 +1106,12 @@ int policy_mkdir(__u64 *ctx)
 	const char *path = (void *)ctx[1];
 	__u32 zero = 0;
 	struct policy_cfg *c = bpf_map_lookup_elem(&policy, &zero);
+	__u64 *scope = bpf_map_lookup_elem(&policy_scope, &zero);
 	struct ev_verdict *e = verdict_scratch();
 	long n;
 
-	if (!c || !e || !c->active || c->scope_id || cg->level != (int)c->scope_level)
+	/* Also when the scope is made again: its id is new. */
+	if (!c || !scope || !e || cg->level != (int)c->scope_level)
 		return 0;
 	n = bpf_probe_read_kernel_str(e->path, POLICY_SCOPE_LEN, path);
 	if (n != (long)c->scope_len + 1)
@@ -1027,6 +1122,6 @@ int policy_mkdir(__u64 *ctx)
 		if (e->path[i] != c->scope[i])
 			return 0;
 	}
-	c->scope_id = cg->kn->id;
+	*scope = cg->kn->id;
 	return 0;
 }
