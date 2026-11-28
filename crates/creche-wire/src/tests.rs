@@ -48,6 +48,7 @@ fn kind_codes_round_trip() {
         Kind::Cgroup,
         Kind::Verdict,
         Kind::PolicyApplied,
+        Kind::PolicyRefused,
         Kind::Rule,
         Kind::Policy,
     ] {
@@ -1032,7 +1033,7 @@ mod policy_records {
             Body::Verdict(Verdict {
                 target: Target::Exec,
                 outcome: Outcome::WouldRefuse,
-                rule: None,
+                rule: Matched::Default,
                 path: b"/tmp/x",
                 addr: None,
                 port: 0,
@@ -1061,7 +1062,7 @@ mod policy_records {
             (v.outcome, v.rule, v.addr, v.port),
             (
                 Outcome::Refused,
-                Some(4),
+                Matched::Rule(4),
                 Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
                 443
             )
@@ -1074,6 +1075,27 @@ mod policy_records {
             decode_one(applied.as_bytes()).body,
             Body::PolicyApplied { digest: [7; 32] }
         );
+        let refused = PolicyRefusedRecord {
+            header: Header::for_observer(Kind::PolicyRefused, POLICY_REFUSED_LEN, 1, 2),
+            digest: [8; 32],
+            reason: Refusal::HashCollision.code(),
+            reserved: [0; 6],
+        };
+        assert_eq!(
+            decode_one(refused.as_bytes()).body,
+            Body::PolicyRefused {
+                digest: [8; 32],
+                reason: 5
+            }
+        );
+        // The unresolved-path rule index.
+        let mut unresolved = rec.clone();
+        unresolved[offset_of!(VerdictRecord, rule)..][..2]
+            .copy_from_slice(&UNRESOLVED_RULE.to_ne_bytes());
+        let Body::Verdict(v) = decode_one(&unresolved).body else {
+            panic!("not a verdict");
+        };
+        assert_eq!(v.rule, Matched::Unresolved);
     }
 
     /// Whether a rule may carry `path`, stated apart from the code under test.
@@ -1158,6 +1180,19 @@ mod policy_records {
                 prop_assert!(bits > most || lo > hi);
             }
         }
+    }
+
+    #[test]
+    fn refusal_codes_round_trip_and_have_names() {
+        for r in Refusal::ALL {
+            assert_eq!(Refusal::from_code(r.code()), Some(r));
+        }
+        assert_eq!(Refusal::from_code(0), None);
+        let names: Vec<_> = Refusal::ALL.iter().map(|r| r.name()).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
     }
 
     #[test]

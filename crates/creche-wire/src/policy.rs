@@ -18,6 +18,14 @@ use crate::{
 
 /// Most rules in a policy.
 pub const MAX_RULES: u32 = 1024;
+/// Most distinct lengths among a policy's prefix rules (paths ending in `/`):
+/// the observer looks a path up at each. The host checks it before sending.
+pub const MAX_PREFIX_LENGTHS: usize = 32;
+/// Rule index a verdict carries for the policy's default.
+pub const DEFAULT_RULE: u16 = u16::MAX;
+/// Rule index a verdict carries for a path the kernel could not resolve. Such
+/// a path is refused, or would be, wherever a rule or the default denies.
+pub const UNRESOLVED_RULE: u16 = u16::MAX - 1;
 
 /// What a rule, or a policy's default, does with what it matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +242,7 @@ pub struct VerdictRecord {
     pub target: u8,
     /// See [`Outcome`].
     pub outcome: u8,
-    /// Index of the rule that matched, `u16::MAX` for the policy's default.
+    /// Index of the rule that matched, [`DEFAULT_RULE`] or [`UNRESOLVED_RULE`].
     pub rule: u16,
     /// Address family for connect verdicts.
     pub family: u16,
@@ -255,6 +263,7 @@ const _: () = {
     assert!(size_of::<RulePrefix>() == 48);
     assert!(size_of::<PolicyPrefix>() == 32);
     assert!(size_of::<PolicyAppliedRecord>() == 48);
+    assert!(size_of::<PolicyRefusedRecord>() == 56);
     assert!(size_of::<VerdictRecord>() == 304);
     assert!(offset_of!(VerdictRecord, path) == 44);
     assert!(
@@ -310,6 +319,110 @@ pub struct Policy<'a> {
     pub scope: &'a [u8],
 }
 
+/// What decided a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matched {
+    /// The rule at this index.
+    Rule(u16),
+    /// The policy's default.
+    Default,
+    /// The path could not be resolved, so no rule could be matched.
+    Unresolved,
+}
+
+/// Why the observer did not put a policy in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The policy record counts other rules than were sent.
+    RuleCount,
+    /// More than [`MAX_RULES`] rules.
+    TooManyRules,
+    /// The scope is longer than the observer takes.
+    ScopeTooLong,
+    /// More than [`MAX_PREFIX_LENGTHS`] distinct prefix lengths.
+    TooManyPrefixLengths,
+    /// Two different rule paths of one target hash alike.
+    HashCollision,
+    /// More port ranges on one network than the observer takes.
+    TooManyPortRanges,
+    /// Enforce mode, which the observer does not take yet.
+    EnforceUnsupported,
+    /// A record the host does not send.
+    UnexpectedRecord,
+    /// The kernel refused the maps or programs.
+    NotApplied,
+}
+
+impl Refusal {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::RuleCount,
+        Self::TooManyRules,
+        Self::ScopeTooLong,
+        Self::TooManyPrefixLengths,
+        Self::HashCollision,
+        Self::TooManyPortRanges,
+        Self::EnforceUnsupported,
+        Self::UnexpectedRecord,
+        Self::NotApplied,
+    ];
+
+    /// The on-wire value.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::RuleCount => 1,
+            Self::TooManyRules => 2,
+            Self::ScopeTooLong => 3,
+            Self::TooManyPrefixLengths => 4,
+            Self::HashCollision => 5,
+            Self::TooManyPortRanges => 6,
+            Self::EnforceUnsupported => 7,
+            Self::UnexpectedRecord => 8,
+            Self::NotApplied => 9,
+        }
+    }
+
+    /// The refusal for an on-wire value, if known.
+    #[must_use]
+    pub fn from_code(code: u16) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.code() == code)
+    }
+
+    /// Its name in output lines.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RuleCount => "rule_count",
+            Self::TooManyRules => "too_many_rules",
+            Self::ScopeTooLong => "scope_too_long",
+            Self::TooManyPrefixLengths => "too_many_prefix_lengths",
+            Self::HashCollision => "hash_collision",
+            Self::TooManyPortRanges => "too_many_port_ranges",
+            Self::EnforceUnsupported => "enforce_unsupported",
+            Self::UnexpectedRecord => "unexpected_record",
+            Self::NotApplied => "not_applied",
+        }
+    }
+}
+
+/// Sent by the observer when it does not put a policy in force. The policy in
+/// force before stays.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct PolicyRefusedRecord {
+    /// Common header. `pid` is the observer's.
+    pub header: Header,
+    /// SHA-256 of the policy's records received, as far as they went.
+    pub digest: [u8; 32],
+    /// See [`Refusal`].
+    pub reason: u16,
+    /// Zero.
+    pub reserved: [u8; 6],
+}
+
+/// Length of a policy-refused record.
+pub const POLICY_REFUSED_LEN: u16 = crate::record_len(size_of::<PolicyRefusedRecord>());
+
 /// A refusal, or a would-be or audited one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdict<'a> {
@@ -317,8 +430,8 @@ pub struct Verdict<'a> {
     pub target: Target,
     /// What happened.
     pub outcome: Outcome,
-    /// Index of the rule that matched, `None` for the policy's default.
-    pub rule: Option<u16>,
+    /// What decided it.
+    pub rule: Matched,
     /// The file for exec and open.
     pub path: &'a [u8],
     /// The destination for connect, `None` for other families.
@@ -440,6 +553,7 @@ pub(crate) fn decode_body(
         Kind::Rule => size_of::<RulePrefix>(),
         Kind::Policy => size_of::<PolicyPrefix>(),
         Kind::PolicyApplied => size_of::<PolicyAppliedRecord>(),
+        Kind::PolicyRefused => size_of::<PolicyRefusedRecord>(),
         _ => return Err(bad_field),
     };
     if rec.len() < fixed {
@@ -449,6 +563,13 @@ pub(crate) fn decode_body(
         Kind::Verdict => Body::Verdict(decode_verdict(rec).ok_or(bad_field)?),
         Kind::Rule => Body::Rule(decode_rule(rec).ok_or(bad_field)?),
         Kind::Policy => Body::Policy(decode_policy(rec).ok_or(bad_field)?),
+        Kind::PolicyRefused => {
+            let (p, _) = PolicyRefusedRecord::read_from_prefix(rec).map_err(|_| truncated)?;
+            Body::PolicyRefused {
+                digest: p.digest,
+                reason: p.reason,
+            }
+        }
         Kind::PolicyApplied => {
             let (p, _) = PolicyAppliedRecord::read_from_prefix(rec).map_err(|_| truncated)?;
             Body::PolicyApplied { digest: p.digest }
@@ -525,7 +646,11 @@ fn decode_verdict(rec: &[u8]) -> Option<Verdict<'_>> {
     Some(Verdict {
         target: Target::from_code(v.target)?,
         outcome: Outcome::from_code(v.outcome)?,
-        rule: (v.rule != u16::MAX).then_some(v.rule),
+        rule: match v.rule {
+            DEFAULT_RULE => Matched::Default,
+            UNRESOLVED_RULE => Matched::Unresolved,
+            index => Matched::Rule(index),
+        },
         path: until_nul(path),
         addr: ip_addr(v.family, v.addr),
         port: v.port,

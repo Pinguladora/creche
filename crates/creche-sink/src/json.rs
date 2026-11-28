@@ -2,7 +2,7 @@
 
 use std::io::Write as _;
 
-use creche_wire::policy::{Outcome, Target, Verdict};
+use creche_wire::policy::{Matched, Outcome, Refusal, Target, Verdict};
 use creche_wire::{Body, HelloFlags, Kind, Labels, Record};
 
 use crate::k8s::{Pod, Unresolved};
@@ -323,8 +323,9 @@ pub fn render_judged(
             line.out
                 .extend_from_slice(&Cgroup::new(path, owner_uid, labels).json);
         }
-        Body::Verdict(verdict) => verdict_fields(&mut line, &verdict),
-        Body::PolicyApplied { digest } => line.hex(key!("creche.policy.digest"), &digest),
+        Body::Verdict(_) | Body::PolicyApplied { .. } | Body::PolicyRefused { .. } => {
+            policy_fields(&mut line, &record.body);
+        }
         // Policy records go from the host to the guest. A stream holding one
         // is refused before it is rendered.
         Body::Rule(_) | Body::Policy(_) => line.num(key!("creche.record.kind"), h.kind),
@@ -337,6 +338,22 @@ pub fn render_judged(
         }
     }
     line.end();
+}
+
+/// The fields of a verdict, or of a policy the observer applied or refused.
+fn policy_fields(line: &mut Line<'_>, body: &Body<'_>) {
+    match *body {
+        Body::Verdict(verdict) => verdict_fields(line, &verdict),
+        Body::PolicyApplied { digest } => line.hex(key!("creche.policy.digest"), &digest),
+        Body::PolicyRefused { digest, reason } => {
+            line.hex(key!("creche.policy.digest"), &digest);
+            match Refusal::from_code(reason) {
+                Some(r) => line.str(key!("creche.policy.refusal"), r.name()),
+                None => line.num(key!("creche.policy.refusal"), reason),
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What a policy did, or would have done, to the process in the line.
@@ -354,8 +371,9 @@ fn verdict_fields(line: &mut Line<'_>, v: &Verdict<'_>) {
     line.str(key!("creche.policy.target"), target);
     line.str(key!("creche.policy.outcome"), outcome);
     match v.rule {
-        Some(rule) => line.num(key!("creche.policy.rule"), rule),
-        None => line.str(key!("creche.policy.rule"), "default"),
+        Matched::Rule(rule) => line.num(key!("creche.policy.rule"), rule),
+        Matched::Default => line.str(key!("creche.policy.rule"), "default"),
+        Matched::Unresolved => line.str(key!("creche.policy.rule"), "unresolved_path"),
     }
     if v.target == Target::Connect {
         match v.addr {
@@ -381,6 +399,7 @@ fn event_name(code: u16) -> &'static str {
         Some(Kind::Cgroup) => "creche.cgroup.context",
         Some(Kind::Verdict) => "creche.policy.verdict",
         Some(Kind::PolicyApplied) => "creche.policy.applied",
+        Some(Kind::PolicyRefused) => "creche.policy.refused",
         Some(Kind::Rule | Kind::Policy) | None => "creche.unknown",
     }
 }
@@ -736,13 +755,13 @@ mod tests {
 
     #[test]
     fn verdict_and_applied_lines_say_what_the_policy_did() {
-        use creche_wire::policy::{Outcome, Target, Verdict};
+        use creche_wire::policy::{Matched, Outcome, Refusal, Target, Verdict};
         let v = rendered(
             Kind::Verdict,
             Body::Verdict(Verdict {
                 target: Target::Exec,
                 outcome: Outcome::WouldRefuse,
-                rule: None,
+                rule: Matched::Default,
                 path: b"/tmp/x",
                 addr: None,
                 port: 0,
@@ -768,7 +787,7 @@ mod tests {
             Body::Verdict(Verdict {
                 target: Target::Connect,
                 outcome: Outcome::Refused,
-                rule: Some(3),
+                rule: Matched::Rule(3),
                 path: b"",
                 addr: Some("10.0.0.1".parse().unwrap()),
                 port: 443,
@@ -786,6 +805,35 @@ mod tests {
         let mut digest = [0; 32];
         digest[0] = 0xab;
         digest[31] = 0x01;
+        let v = rendered(
+            Kind::PolicyRefused,
+            Body::PolicyRefused {
+                digest,
+                reason: Refusal::EnforceUnsupported.code(),
+            },
+        );
+        assert_eq!(v["event.name"], "creche.policy.refused");
+        assert_eq!(v["creche.policy.refusal"], "enforce_unsupported");
+        let v = rendered(
+            Kind::PolicyRefused,
+            Body::PolicyRefused {
+                digest,
+                reason: 900,
+            },
+        );
+        assert_eq!(v["creche.policy.refusal"], 900);
+        let v = rendered(
+            Kind::Verdict,
+            Body::Verdict(Verdict {
+                target: Target::Open,
+                outcome: Outcome::WouldRefuse,
+                rule: Matched::Unresolved,
+                path: b"",
+                addr: None,
+                port: 0,
+            }),
+        );
+        assert_eq!(v["creche.policy.rule"], "unresolved_path");
         let v = rendered(Kind::PolicyApplied, Body::PolicyApplied { digest });
         assert_eq!(v["event.name"], "creche.policy.applied");
         assert_eq!(

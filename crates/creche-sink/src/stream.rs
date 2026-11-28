@@ -388,9 +388,6 @@ fn render_all(
     Ok(records.consumed())
 }
 
-/// Validates the complete records in `buf`, writes them as one frame (see
-/// [`Format::Raw`]) and returns the bytes they took. Writes nothing when no
-/// record is complete yet.
 /// `record`, unless it is a kind only the host sends: a guest sending one is
 /// corrupt.
 fn from_guest(record: Record<'_>) -> Result<Record<'_>, DecodeError> {
@@ -403,6 +400,9 @@ fn from_guest(record: Record<'_>) -> Result<Record<'_>, DecodeError> {
     }
 }
 
+/// Validates the complete records in `buf`, writes them as one frame (see
+/// [`Format::Raw`]) and returns the bytes they took. Writes nothing when no
+/// record is complete yet.
 fn frame_all(buf: &[u8], sandbox: &str, out: &mut Vec<u8>) -> Result<usize, DecodeError> {
     let mut records = Records::new(buf);
     for record in &mut records {
