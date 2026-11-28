@@ -280,9 +280,12 @@ impl Assembler {
     /// A [`PolicyError`] when the records do not make a policy. What was
     /// collected is dropped, and the next record starts a new policy.
     pub fn push(&mut self, record: &Record<'_>, bytes: &[u8]) -> Result<Option<Compiled>, Refused> {
+        // First, so a refusal's digest covers every record received, the one
+        // refused included.
+        self.hasher.update(bytes);
         let result = match record.body {
-            Body::Rule(rule) => self.rule(&rule, bytes).map(|()| None),
-            Body::Policy(policy) => self.finish(&policy, bytes).map(Some),
+            Body::Rule(rule) => self.rule(&rule).map(|()| None),
+            Body::Policy(policy) => self.finish(&policy).map(Some),
             _ => Err(PolicyError::Unexpected(record.header.kind)),
         };
         let result = result.map_err(|error| Refused {
@@ -295,11 +298,10 @@ impl Assembler {
         result
     }
 
-    fn rule(&mut self, rule: &Rule<'_>, bytes: &[u8]) -> Result<(), PolicyError> {
+    fn rule(&mut self, rule: &Rule<'_>) -> Result<(), PolicyError> {
         if self.rules >= MAX_RULES {
             return Err(PolicyError::TooManyRules);
         }
-        self.hasher.update(bytes);
         let index = u16::try_from(self.rules).map_err(|_| PolicyError::TooManyRules)?;
         self.rules = self.rules.saturating_add(1);
         let value = RuleValue {
@@ -360,9 +362,7 @@ impl Assembler {
         Ok(())
     }
 
-    fn finish(&mut self, policy: &Policy<'_>, bytes: &[u8]) -> Result<Compiled, PolicyError> {
-        // First, so a refusal's digest covers this record too.
-        self.hasher.update(bytes);
+    fn finish(&mut self, policy: &Policy<'_>) -> Result<Compiled, PolicyError> {
         if policy.rules != self.rules {
             return Err(PolicyError::RuleCount {
                 claimed: policy.rules,
@@ -691,7 +691,10 @@ mod tests {
         for _ in 0..MAX_RULES {
             assert_eq!(feed(&mut asm, &r), Ok(None));
         }
-        assert_eq!(feed(&mut asm, &r), Err(PolicyError::TooManyRules));
+        let refused = asm.push(&decode(&r).unwrap().unwrap().0, &r).unwrap_err();
+        assert_eq!(refused.error, PolicyError::TooManyRules);
+        let all = r.repeat(usize::try_from(MAX_RULES).unwrap() + 1);
+        assert_eq!(refused.digest, <[u8; 32]>::from(Sha256::digest(&all)));
     }
 
     #[test]
