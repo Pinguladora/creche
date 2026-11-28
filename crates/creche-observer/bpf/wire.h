@@ -18,6 +18,7 @@ enum ev_kind {
 	EV_CONNECT = 4,
 	EV_OPEN_WRITE = 5,
 	EV_TASK = 6,
+	EV_VERDICT = 7,
 };
 
 struct ev_hdr {
@@ -81,6 +82,20 @@ struct ev_exec {
 	__u16 path_len;
 	__u16 args_len;
 	char data[PATH_LEN + ARGS_LEN];
+};
+
+/* A refusal, or a would-be or audited one (ADR 0021). Sent truncated to the
+ * used part of path. */
+struct ev_verdict {
+	struct ev_hdr hdr;
+	__u8 target;
+	__u8 outcome;
+	__u16 rule;
+	__u16 family;
+	__u16 port;
+	__u8 addr[16];
+	__u32 path_len;
+	char path[PATH_LEN];
 };
 
 #endif

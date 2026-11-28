@@ -46,11 +46,16 @@ fn kind_codes_round_trip() {
         Kind::Hello,
         Kind::Heartbeat,
         Kind::Cgroup,
+        Kind::Verdict,
+        Kind::PolicyApplied,
+        Kind::PolicyRefused,
+        Kind::Rule,
+        Kind::Policy,
     ] {
         assert_eq!(Kind::from_code(kind.code()), Some(kind));
     }
     assert_eq!(Kind::from_code(0), None);
-    assert_eq!(Kind::from_code(7), None);
+    assert_eq!(Kind::from_code(8), None);
 }
 
 /// The context the test task and exec records carry.
@@ -867,4 +872,427 @@ fn encoded_task_records_decode_to_their_fields() {
         encode_task(header, &context(b"a"), b"b", &mut [0; 20]),
         None
     );
+}
+
+mod policy_records {
+    use super::*;
+    use crate::policy::*;
+    use core::net::Ipv4Addr;
+
+    fn net(addr: IpAddr, prefix_bits: u8, port_lo: u16, port_hi: u16) -> Rule<'static> {
+        Rule {
+            action: Action::Deny,
+            target: Target::Connect,
+            matcher: Matcher::Net {
+                addr,
+                prefix_bits,
+                port_lo,
+                port_hi,
+            },
+        }
+    }
+
+    fn path(target: Target, path: &'static [u8]) -> Rule<'static> {
+        Rule {
+            action: Action::Allow,
+            target,
+            matcher: Matcher::Path(path),
+        }
+    }
+
+    fn encoded_rule(rule: &Rule<'_>) -> Option<Vec<u8>> {
+        let mut out = [0; MAX_RECORD_LEN];
+        encode_rule(rule, &mut out).map(|len| out[..len].to_vec())
+    }
+
+    #[test]
+    fn rules_round_trip() {
+        let v6 = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1));
+        for rule in [
+            path(Target::Exec, b"/usr/bin/"),
+            path(Target::Open, b"/etc/shadow"),
+            net(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8, 0, u16::MAX),
+            net(v6, 128, 443, 443),
+        ] {
+            let bytes = encoded_rule(&rule).unwrap();
+            let rec = decode_one(&bytes);
+            assert_eq!(rec.header.kind, Kind::Rule.code());
+            assert_eq!(rec.body, Body::Rule(rule));
+        }
+    }
+
+    #[test]
+    fn invalid_rules_are_not_encoded() {
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for rule in [
+            path(Target::Exec, b"bin/sh"),
+            path(Target::Exec, b"/usr/../bin/sh"),
+            path(Target::Open, b"/a\0b"),
+            path(Target::Open, b""),
+            path(Target::Open, &[b'/'; PATH_LEN]),
+            net(v4, 33, 0, 1),
+            net(v4, 8, 2, 1),
+            Rule {
+                target: Target::Connect,
+                ..path(Target::Exec, b"/bin/sh")
+            },
+            Rule {
+                target: Target::Exec,
+                ..net(v4, 8, 0, 1)
+            },
+        ] {
+            assert_eq!(encoded_rule(&rule), None, "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_rule_records_are_corrupt() {
+        let good = encoded_rule(&path(Target::Exec, b"/bin/sh")).unwrap();
+        let mut bad_action = good.clone();
+        bad_action[offset_of!(RulePrefix, action)] = 3;
+        let mut bad_target = good.clone();
+        bad_target[offset_of!(RulePrefix, target)] = 9;
+        let mut reserved = good.clone();
+        reserved[offset_of!(RulePrefix, reserved)] = 1;
+        let mut relative = good.clone();
+        relative[size_of::<RulePrefix>()] = b'x';
+        for rec in [bad_action, bad_target, reserved, relative] {
+            assert!(
+                matches!(decode(&rec), Err(DecodeError::BadField { .. })),
+                "{rec:?}"
+            );
+        }
+        // Cut inside the fixed part.
+        let mut short = good[..20].to_vec();
+        short[2..4].copy_from_slice(&20_u16.to_ne_bytes());
+        assert!(matches!(decode(&short), Err(DecodeError::Truncated { .. })));
+    }
+
+    fn policy(scope: &'static [u8]) -> Policy<'static> {
+        Policy {
+            default: Action::Deny,
+            mode: Mode::Audit,
+            flags: PolicyFlags::REFUSE_CHANGED_CODE,
+            rules: 3,
+            scope,
+        }
+    }
+
+    #[test]
+    fn policies_round_trip_and_bad_ones_are_refused() {
+        let mut out = [0; MAX_RECORD_LEN];
+        let len = encode_policy(&policy(b"/kubepods"), &mut out).unwrap();
+        assert_eq!(
+            decode_one(&out[..len]).body,
+            Body::Policy(policy(b"/kubepods"))
+        );
+        for bad in [
+            Policy {
+                default: Action::Audit,
+                ..policy(b"/")
+            },
+            Policy {
+                flags: PolicyFlags::read_from_bytes(&4_u16.to_ne_bytes()).unwrap(),
+                ..policy(b"/")
+            },
+            Policy {
+                rules: MAX_RULES + 1,
+                ..policy(b"/")
+            },
+            policy(b"kubepods"),
+            policy(b"/a\0"),
+            policy(b"/work/."),
+            policy(b"/work/../other"),
+            policy(b"/work//a"),
+            policy(b"/work/"),
+        ] {
+            assert_eq!(encode_policy(&bad, &mut out), None, "{bad:?}");
+        }
+        // A mode the decoder does not know.
+        let len = encode_policy(&policy(b"/"), &mut out).unwrap();
+        out[offset_of!(PolicyPrefix, mode)] = 2;
+        assert!(matches!(
+            decode(&out[..len]),
+            Err(DecodeError::BadField { .. })
+        ));
+    }
+
+    #[test]
+    fn verdicts_and_applied_policies_decode() {
+        let path = b"/tmp/x\0";
+        let len = offset_of!(VerdictRecord, path) + path.len();
+        let rec = record(
+            Kind::Verdict,
+            len,
+            &[
+                (offset_of!(VerdictRecord, target), &[Target::Exec.code()]),
+                (offset_of!(VerdictRecord, outcome), &[2]),
+                (offset_of!(VerdictRecord, rule), &u16::MAX.to_ne_bytes()),
+                (offset_of!(VerdictRecord, path_len), &7_u32.to_ne_bytes()),
+                (offset_of!(VerdictRecord, path), path),
+            ],
+        );
+        assert_eq!(
+            decode_one(&rec).body,
+            Body::Verdict(Verdict {
+                target: Target::Exec,
+                outcome: Outcome::WouldRefuse,
+                rule: Matched::Default,
+                path: b"/tmp/x",
+                addr: None,
+                port: 0,
+            })
+        );
+        // A path length that disagrees with the record's.
+        let mut bad = rec.clone();
+        bad[offset_of!(VerdictRecord, path_len)] = 9;
+        assert!(matches!(decode(&bad), Err(DecodeError::BadField { .. })));
+        let connect = record(
+            Kind::Verdict,
+            offset_of!(VerdictRecord, path),
+            &[
+                (offset_of!(VerdictRecord, target), &[Target::Connect.code()]),
+                (offset_of!(VerdictRecord, outcome), &[1]),
+                (offset_of!(VerdictRecord, rule), &4_u16.to_ne_bytes()),
+                (offset_of!(VerdictRecord, family), &AF_INET.to_ne_bytes()),
+                (offset_of!(VerdictRecord, port), &443_u16.to_ne_bytes()),
+                (offset_of!(VerdictRecord, addr), &[10, 0, 0, 1]),
+            ],
+        );
+        let Body::Verdict(v) = decode_one(&connect).body else {
+            panic!("not a verdict");
+        };
+        assert_eq!(
+            (v.outcome, v.rule, v.addr, v.port),
+            (
+                Outcome::Refused,
+                Matched::Rule(4),
+                Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                443
+            )
+        );
+        let applied = PolicyAppliedRecord {
+            header: Header::for_observer(Kind::PolicyApplied, POLICY_APPLIED_LEN, 1, 2),
+            digest: [7; 32],
+        };
+        assert_eq!(
+            decode_one(applied.as_bytes()).body,
+            Body::PolicyApplied { digest: [7; 32] }
+        );
+        let refused = PolicyRefusedRecord {
+            header: Header::for_observer(Kind::PolicyRefused, POLICY_REFUSED_LEN, 1, 2),
+            digest: [8; 32],
+            reason: Refusal::HashCollision.code(),
+            reserved: [0; 6],
+        };
+        assert_eq!(
+            decode_one(refused.as_bytes()).body,
+            Body::PolicyRefused {
+                digest: [8; 32],
+                reason: 5
+            }
+        );
+        // The unresolved-path rule index.
+        let mut unresolved = rec.clone();
+        unresolved[offset_of!(VerdictRecord, rule)..][..2]
+            .copy_from_slice(&UNRESOLVED_RULE.to_ne_bytes());
+        let Body::Verdict(v) = decode_one(&unresolved).body else {
+            panic!("not a verdict");
+        };
+        assert_eq!(v.rule, Matched::Unresolved);
+    }
+
+    /// Whether a rule may carry `path`, stated apart from the code under test.
+    fn valid_path(path: &[u8]) -> bool {
+        path.first() == Some(&b'/')
+            && path.len() < PATH_LEN
+            && !path.contains(&0)
+            && !path.split(|&b| b == b'/').any(|c| c == b"..")
+    }
+
+    proptest! {
+        #[test]
+        fn path_rules_encode_exactly_when_valid_and_decode_to_themselves(
+            path in proptest::collection::vec(
+                prop_oneof![Just(b'/'), Just(b'.'), Just(0_u8), b'a'..=b'c'],
+                0..300,
+            ),
+            exec in any::<bool>(),
+        ) {
+            let target = if exec { Target::Exec } else { Target::Open };
+            let rule = Rule { action: Action::Deny, target, matcher: Matcher::Path(&path) };
+            let mut out = [0; MAX_RECORD_LEN];
+            match encode_rule(&rule, &mut out) {
+                Some(len) => {
+                    prop_assert!(valid_path(&path));
+                    prop_assert_eq!(decode_one(&out[..len]).body, Body::Rule(rule));
+                }
+                None => prop_assert!(!valid_path(&path)),
+            }
+        }
+
+        #[test]
+        fn policies_encode_exactly_when_valid_and_decode_to_themselves(
+            scope in proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(0_u8), b'a'..=b'c'], 0..600),
+            default in 0_u8..3,
+            enforce in any::<bool>(),
+            flags in any::<u16>(),
+            rules in 0..=MAX_RULES + 1,
+        ) {
+            let p = Policy {
+                default: Action::from_code(default).unwrap(),
+                mode: if enforce { Mode::Enforce } else { Mode::Audit },
+                flags: PolicyFlags::read_from_bytes(&flags.to_ne_bytes()).unwrap(),
+                rules,
+                scope: &scope,
+            };
+            let plain = scope == b"/"
+                || (scope.first() == Some(&b'/')
+                    && scope.len() <= CGROUP_PATH_LEN
+                    && !scope.contains(&0)
+                    && scope[1..]
+                        .split(|&b| b == b'/')
+                        .all(|c| !c.is_empty() && c != b"." && c != b".."));
+            let valid = default < 2 && flags < 4 && rules <= MAX_RULES && plain;
+            let mut out = [0; MAX_RECORD_LEN];
+            match encode_policy(&p, &mut out) {
+                Some(len) => {
+                    prop_assert!(valid);
+                    prop_assert_eq!(decode_one(&out[..len]).body, Body::Policy(p));
+                }
+                None => prop_assert!(!valid),
+            }
+        }
+
+        #[test]
+        fn encoded_net_rules_decode_to_themselves(
+            v6 in any::<bool>(),
+            bytes in any::<[u8; 16]>(),
+            bits in any::<u8>(),
+            lo in any::<u16>(),
+            hi in any::<u16>(),
+        ) {
+            let addr = if v6 {
+                IpAddr::V6(Ipv6Addr::from(bytes))
+            } else {
+                let [a, b, c, d, ..] = bytes;
+                IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+            };
+            let rule = net(addr, bits, lo, hi);
+            let most = if v6 { 128 } else { 32 };
+            if let Some(rec) = encoded_rule(&rule) {
+                prop_assert_eq!(decode_one(&rec).body, Body::Rule(rule));
+            } else {
+                prop_assert!(bits > most || lo > hi);
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_codes_round_trip_and_have_names() {
+        for r in Refusal::ALL {
+            assert_eq!(Refusal::from_code(r.code()), Some(r));
+        }
+        assert_eq!(Refusal::from_code(0), None);
+        let names: Vec<_> = Refusal::ALL.iter().map(|r| r.name()).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+    }
+
+    #[test]
+    fn codes_and_flags_round_trip() {
+        for a in [Action::Allow, Action::Deny, Action::Audit] {
+            assert_eq!(Action::from_code(a.code()), Some(a));
+        }
+        for t in [Target::Exec, Target::Open, Target::Connect] {
+            assert_eq!(Target::from_code(t.code()), Some(t));
+        }
+        for o in [Outcome::Refused, Outcome::WouldRefuse, Outcome::Audited] {
+            assert_eq!(Outcome::from_code(o.code()), Some(o));
+        }
+        assert_eq!(
+            (
+                Action::from_code(3),
+                Target::from_code(0),
+                Outcome::from_code(0)
+            ),
+            (None, None, None)
+        );
+        let both = PolicyFlags::REFUSE_CHANGED_CODE.with(PolicyFlags::REFUSE_ANON_CODE);
+        assert_eq!(both.bits(), 3);
+        assert_eq!(both.with(PolicyFlags::REFUSE_ANON_CODE), both);
+        assert!(both.contains(PolicyFlags::REFUSE_ANON_CODE));
+        assert!(!PolicyFlags::REFUSE_CHANGED_CODE.contains(PolicyFlags::REFUSE_ANON_CODE));
+        assert!(!PolicyFlags::default().contains(PolicyFlags::REFUSE_CHANGED_CODE));
+    }
+
+    #[test]
+    fn enforcing_policies_round_trip() {
+        let mut out = [0; MAX_RECORD_LEN];
+        let p = Policy {
+            mode: Mode::Enforce,
+            default: Action::Allow,
+            ..policy(b"/")
+        };
+        let len = encode_policy(&p, &mut out).unwrap();
+        assert_eq!(decode_one(&out[..len]).body, Body::Policy(p));
+        // Reserved bytes must be zero.
+        out[offset_of!(PolicyPrefix, reserved)] = 1;
+        assert!(matches!(
+            decode(&out[..len]),
+            Err(DecodeError::BadField { .. })
+        ));
+    }
+
+    #[test]
+    fn connect_rules_carry_no_path_and_a_valid_network() {
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let good = encoded_rule(&net(v4, 8, 1, 2)).unwrap();
+        // A path after a connect rule.
+        let mut with_path = good.clone();
+        with_path.push(b'/');
+        let len = u16::try_from(with_path.len()).unwrap();
+        with_path[2..4].copy_from_slice(&len.to_ne_bytes());
+        with_path[offset_of!(RulePrefix, path_len)] = 1;
+        // Too many prefix bits for IPv4, with valid ports.
+        let mut wide = good.clone();
+        wide[offset_of!(RulePrefix, prefix_bits)] = 33;
+        for rec in [with_path, wide] {
+            assert!(
+                matches!(decode(&rec), Err(DecodeError::BadField { .. })),
+                "{rec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_paths_are_bounded() {
+        let verdict = |n: usize| {
+            let len = offset_of!(VerdictRecord, path) + n;
+            let path = vec![b'a'; n];
+            record(
+                Kind::Verdict,
+                len,
+                &[
+                    (offset_of!(VerdictRecord, target), &[1]),
+                    (offset_of!(VerdictRecord, outcome), &[1]),
+                    (
+                        offset_of!(VerdictRecord, path_len),
+                        &u32::try_from(n).unwrap().to_ne_bytes(),
+                    ),
+                    (offset_of!(VerdictRecord, path), &path),
+                ],
+            )
+        };
+        assert!(matches!(
+            decode_one(&verdict(PATH_LEN)).body,
+            Body::Verdict(_)
+        ));
+        assert!(matches!(
+            decode(&verdict(PATH_LEN + 1)),
+            Err(DecodeError::BadField { .. })
+        ));
+    }
 }

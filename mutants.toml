@@ -4,6 +4,7 @@
 # in a microVM cover them instead.
 examine_globs = [
     "crates/creche-wire/src/lib.rs",
+    "crates/creche-wire/src/policy.rs",
     "crates/creche-observer/src/queue.rs",
     "crates/creche-sink/src/json.rs",
     "crates/creche-sink/src/stream.rs",

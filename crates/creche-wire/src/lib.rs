@@ -9,6 +9,7 @@
 //! it on exit.
 //! A [`CgroupPrefix`] record describes a cgroup, by id, before the first task
 //! or exec record in it: its path and the labels its owner set on it.
+//! Policy records go the other way, from the host, see [`policy`].
 //! Most records are produced by the guest kernel (the BPF ring buffer records are
 //! the wire format, see `crates/creche-observer/bpf/observer.bpf.c`). Hello,
 //! heartbeat and cgroup records are produced by the observer itself. Fields are native-endian:
@@ -27,8 +28,10 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
+pub mod policy;
+
 /// Wire format version, sent in the hello record.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Length of a task command name, including the NUL terminator.
 pub const COMM_LEN: usize = 16;
 /// Maximum path length carried in a record.
@@ -75,6 +78,16 @@ pub enum Kind {
     Heartbeat,
     /// A cgroup's path and labels, from the observer.
     Cgroup,
+    /// A refusal, or would-be or audited one, from the guest kernel.
+    Verdict,
+    /// A policy is in force, from the observer.
+    PolicyApplied,
+    /// A policy was not put in force, from the observer.
+    PolicyRefused,
+    /// A policy rule, from the host.
+    Rule,
+    /// The end of a policy, from the host.
+    Policy,
 }
 
 impl Kind {
@@ -88,9 +101,14 @@ impl Kind {
             Self::Connect => 4,
             Self::OpenWrite => 5,
             Self::Task => 6,
+            Self::Verdict => 7,
             Self::Hello => 100,
             Self::Heartbeat => 101,
             Self::Cgroup => 102,
+            Self::PolicyApplied => 103,
+            Self::PolicyRefused => 104,
+            Self::Rule => 200,
+            Self::Policy => 201,
         }
     }
 
@@ -104,9 +122,14 @@ impl Kind {
             4 => Self::Connect,
             5 => Self::OpenWrite,
             6 => Self::Task,
+            7 => Self::Verdict,
             100 => Self::Hello,
             101 => Self::Heartbeat,
             102 => Self::Cgroup,
+            103 => Self::PolicyApplied,
+            104 => Self::PolicyRefused,
+            200 => Self::Rule,
+            201 => Self::Policy,
             _ => return None,
         })
     }
@@ -431,6 +454,8 @@ impl HelloFlags {
     /// refuses every other guest process. Without it, any guest process could
     /// send records the host takes for the observer's.
     pub const GUARDED: Self = Self(4);
+    /// The observer takes a policy from the host (ADR 0021).
+    pub const POLICY: Self = Self(8);
 
     /// Raw bit value.
     #[must_use]
@@ -643,6 +668,25 @@ pub enum Body<'a> {
         /// Labels its owner set on it, under `user.creche.agent.`.
         labels: Labels<'a>,
     },
+    /// See [`policy::VerdictRecord`].
+    Verdict(policy::Verdict<'a>),
+    /// See [`policy::PolicyRefusedRecord`].
+    PolicyRefused {
+        /// SHA-256 of the records received, as far as they went.
+        digest: [u8; 32],
+        /// Why, see [`policy::Refusal`]. Kept raw: a newer observer may give
+        /// a reason this decoder does not know.
+        reason: u16,
+    },
+    /// See [`policy::PolicyAppliedRecord`].
+    PolicyApplied {
+        /// SHA-256 of the policy's records.
+        digest: [u8; 32],
+    },
+    /// See [`policy::RulePrefix`].
+    Rule(policy::Rule<'a>),
+    /// See [`policy::PolicyPrefix`].
+    Policy(policy::Policy<'a>),
     /// A kind this decoder does not know, skipped by its length.
     Unknown {
         /// The record bytes after the header.
@@ -833,6 +877,9 @@ fn decode_body(kind: Kind, header: Header, rec: &[u8]) -> Result<Body<'_>, Decod
                 return Err(truncated);
             }
             decode_cgroup(rec).ok_or(bad_field)?
+        }
+        Kind::Verdict | Kind::PolicyApplied | Kind::PolicyRefused | Kind::Rule | Kind::Policy => {
+            policy::decode_body(kind, rec, truncated, bad_field)?
         }
     })
 }
