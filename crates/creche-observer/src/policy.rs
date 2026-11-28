@@ -361,6 +361,8 @@ impl Assembler {
     }
 
     fn finish(&mut self, policy: &Policy<'_>, bytes: &[u8]) -> Result<Compiled, PolicyError> {
+        // First, so a refusal's digest covers this record too.
+        self.hasher.update(bytes);
         if policy.rules != self.rules {
             return Err(PolicyError::RuleCount {
                 claimed: policy.rules,
@@ -376,7 +378,6 @@ impl Assembler {
             .filter(|_| policy.scope.len() <= SCOPE_LEN)
             .ok_or(PolicyError::ScopeTooLong)?
             .copy_from_slice(policy.scope);
-        self.hasher.update(bytes);
         let mut lens: Vec<u16> = self
             .paths
             .keys()
@@ -969,6 +970,16 @@ mod tests {
             feed(&mut asm, &enforce),
             Err(PolicyError::EnforceUnsupported)
         );
+    }
+
+    #[test]
+    fn a_refused_policy_record_is_in_the_digest() {
+        let mut enforce = policy(0, Action::Allow, b"/");
+        enforce[std::mem::offset_of!(creche_wire::policy::PolicyPrefix, mode)] = 1;
+        let (record, _) = decode(&enforce).unwrap().unwrap();
+        let refused = Assembler::default().push(&record, &enforce).unwrap_err();
+        assert_eq!(refused.error, PolicyError::EnforceUnsupported);
+        assert_eq!(refused.digest, <[u8; 32]>::from(Sha256::digest(&enforce)));
     }
 
     #[test]

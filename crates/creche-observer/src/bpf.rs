@@ -235,9 +235,20 @@ impl Probes {
             .get(..config.scope_len as usize)
             .unwrap_or_default();
         let scope = std::str::from_utf8(scope).unwrap_or_default();
-        // Only an id found is written: policy_mkdir may have written one.
-        if let Ok(meta) = fs::metadata(cgroup_root.join(scope.trim_start_matches('/'))) {
-            p.scope.set(0, &meta.ino(), 0)?;
+        // Only an id found is written: policy_mkdir may have written one. If
+        // the scope was made again meanwhile, its new id is written last, by
+        // policy_mkdir or by the next round here.
+        let dir = cgroup_root.join(scope.trim_start_matches('/'));
+        let mut written = None;
+        for _ in 0..3 {
+            let Ok(id) = fs::metadata(&dir).map(|m| m.ino()) else {
+                break;
+            };
+            if written == Some(id) {
+                break;
+            }
+            p.scope.set(0, &id, 0)?;
+            written = Some(id);
         }
         Ok(())
     }

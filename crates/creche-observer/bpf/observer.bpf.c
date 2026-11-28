@@ -1015,6 +1015,22 @@ struct inet6_addr {
 	__u8 addr[16];
 };
 
+/* The first of r's port ranges holding port, if any, into *action and *rule. */
+static __always_inline void port_rule(struct net_rule *r, __u16 port, __u8 *action, __u16 *rule)
+{
+	if (!r)
+		return;
+	for (int i = 0; i < NET_RANGES; i++) {
+		if (i >= r->count)
+			break;
+		if (port >= r->ranges[i].lo && port <= r->ranges[i].hi) {
+			*action = r->ranges[i].action;
+			*rule = r->ranges[i].rule;
+			return;
+		}
+	}
+}
+
 SEC("lsm/socket_connect")
 int policy_connect(__u64 *ctx)
 {
@@ -1023,7 +1039,6 @@ int policy_connect(__u64 *ctx)
 	int verdict = (int)ctx[3];
 	struct policy_cfg *c;
 	struct net_key k = {};
-	struct net_rule *r;
 	struct ev_verdict *e;
 	__u64 lo, hi;
 	__u16 family = 0;
@@ -1062,30 +1077,22 @@ int policy_connect(__u64 *ctx)
 	}
 	k.data[0] = family == AF_INET ? 4 : 6;
 	__builtin_memcpy(k.data + 1, e->addr, sizeof(e->addr));
-	/* An IPv4-mapped IPv6 address reaches the IPv4 host: match IPv4 rules. */
+	action = c->default_deny ? ACT_DENY : ACT_ALLOW;
+	rule = DEFAULT_RULE;
+	/* An IPv4-mapped IPv6 address reaches the IPv4 host: IPv4 rules decide
+	 * first, then IPv6 rules covering the mapped address. */
 	if (family == AF_INET6 && !(e->addr[0] | e->addr[1] | e->addr[2] | e->addr[3] |
 				    e->addr[4] | e->addr[5] | e->addr[6] | e->addr[7] |
 				    e->addr[8] | e->addr[9]) &&
 	    e->addr[10] == 0xff && e->addr[11] == 0xff) {
-		__builtin_memset(k.data, 0, sizeof(k.data));
-		k.data[0] = 4;
-		__builtin_memcpy(k.data + 1, e->addr + 12, 4);
-		k.prefixlen = 8 + 32;
+		struct net_key v4 = { .prefixlen = 8 + 32 };
+
+		v4.data[0] = 4;
+		__builtin_memcpy(v4.data + 1, e->addr + 12, 4);
+		port_rule(bpf_map_lookup_elem(&policy_nets, &v4), e->port, &action, &rule);
 	}
-	action = c->default_deny ? ACT_DENY : ACT_ALLOW;
-	rule = DEFAULT_RULE;
-	r = bpf_map_lookup_elem(&policy_nets, &k);
-	if (r) {
-		for (int i = 0; i < NET_RANGES; i++) {
-			if (i >= r->count)
-				break;
-			if (e->port >= r->ranges[i].lo && e->port <= r->ranges[i].hi) {
-				action = r->ranges[i].action;
-				rule = r->ranges[i].rule;
-				break;
-			}
-		}
-	}
+	if (rule == DEFAULT_RULE)
+		port_rule(bpf_map_lookup_elem(&policy_nets, &k), e->port, &action, &rule);
 	fill_hdr(&e->hdr, EV_VERDICT, 0);
 	e->target = TGT_CONNECT;
 	e->family = family;
