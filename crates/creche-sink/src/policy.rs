@@ -433,15 +433,19 @@ fn read(name: &Path) -> Result<(Select, Encoded), Unread> {
     // The file as opened, a link followed: whoever can write it chooses
     // policies too.
     writable_only_by_us(&meta).map_err(Unread::Invalid)?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_FILE_LEN + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(Unread::Failed)?;
-    if text.len() as u64 > MAX_FILE_LEN {
+    if bytes.len() as u64 > MAX_FILE_LEN {
         return Err(Unread::Invalid(Invalid(format!(
             "longer than {MAX_FILE_LEN} bytes"
         ))));
     }
+    // Read whole, so bytes that are not UTF-8 make an invalid policy, not a
+    // failed read.
+    let text =
+        String::from_utf8(bytes).map_err(|_| Unread::Invalid(Invalid("not UTF-8".into())))?;
     parse(&text).map_err(Unread::Invalid)
 }
 
@@ -804,6 +808,12 @@ mod tests {
         )
         .unwrap();
         // A FIFO with no writer would block a plain open.
+        assert_eq!(Policies::load(tmp.path()).unwrap().loaded.len(), 1);
+        // Bytes that are not UTF-8 make an invalid file, skipped, not a failed scan.
+        let latin1 = tmp.path().join("c.json");
+        fs::write(&latin1, b"{\"select\": \"caf\xe9\"}").unwrap();
+        fs::set_permissions(&latin1, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(read(&latin1), Err(Unread::Invalid(Invalid(why))) if why == "not UTF-8"));
         assert_eq!(Policies::load(tmp.path()).unwrap().loaded.len(), 1);
         // A file that cannot be read may select a sandbox: the scan fails.
         if rustix::process::geteuid().as_raw() != 0 {

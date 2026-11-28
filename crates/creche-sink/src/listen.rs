@@ -31,7 +31,6 @@ use crate::peer::{self, Refusal, Vmm};
 use crate::policy::{Encoded, Policies, Selection, Subject};
 use crate::spiffe::{self, Svid};
 use crate::stream::{Format, SentPolicies, StreamDecoder, now_ns};
-use creche_wire::policy::Refusal as PolicyRefusal;
 use creche_wire::{Body, HELLO_LEN, HelloFlags};
 
 /// How often sandbox directories are rescanned.
@@ -89,8 +88,9 @@ pub struct Options {
     pub policies: Option<PathBuf>,
 }
 
-/// The policy files in force, kept up to date from their directory.
-type PolicyWatch = watch::Receiver<Arc<Policies>>;
+/// The policy files in force, kept up to date from their directory. `None`
+/// until they were read once.
+type PolicyWatch = watch::Receiver<Option<Arc<Policies>>>;
 
 /// The sink's current X.509-SVID, kept up to date from the Workload API.
 type SvidWatch = watch::Receiver<Option<Arc<Svid>>>;
@@ -327,7 +327,7 @@ async fn watch_policies(dir: PathBuf) -> PolicyWatch {
             Ok(Ok(policies)) => Some(policies),
             Ok(Err(why)) => {
                 eprintln!(
-                    "creche-sink: policies in {} not read again: {why}",
+                    "creche-sink: policies in {} not read, those read before stay: {why}",
                     dir.display()
                 );
                 None
@@ -335,8 +335,10 @@ async fn watch_policies(dir: PathBuf) -> PolicyWatch {
             Err(_) => None,
         }
     };
-    let first = load(dir.clone()).await.unwrap_or_default();
-    let (ptx, prx) = watch::channel(Arc::new(first));
+    // Until a scan completes, no sandbox gets a policy: an empty one could
+    // relax a sandbox an unread file selects.
+    let first = load(dir.clone()).await.map(Arc::new);
+    let (ptx, prx) = watch::channel(first);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(POLICY_RELOAD).await;
@@ -344,9 +346,9 @@ async fn watch_policies(dir: PathBuf) -> PolicyWatch {
                 continue;
             };
             ptx.send_if_modified(|old| {
-                let changed = **old != now;
+                let changed = old.as_deref() != Some(&now);
                 if changed {
-                    *old = Arc::new(now);
+                    *old = Some(Arc::new(now));
                 }
                 changed
             });
@@ -833,7 +835,7 @@ impl Drop for Sender {
 /// keeps that policy, across its connections too, when no file selects it any
 /// more or the files cannot be read: relaxing it takes a file that selects it
 /// (ADR 0021). A policy the observer could not put in force is sent again,
-/// waiting longer each time.
+/// waiting longer each time, unless the policy changes meanwhile.
 async fn deliver(
     mut writer: OwnedWriteHalf,
     mut policies: PolicyWatch,
@@ -841,28 +843,39 @@ async fn deliver(
     sent: SentPolicies,
 ) {
     let mut last = None;
+    // The policy not put in force, the wait before sending it again, and when.
+    let mut failing = None;
     let mut retry = POLICY_RETRY;
+    let mut due = None;
     loop {
         if let Some(encoded) = wanted(&mut policies, &known)
             && last != Some(encoded.digest)
         {
+            if failing != Some(encoded.digest) {
+                failing = None;
+                retry = POLICY_RETRY;
+            }
+            due = None;
             sent.push(encoded.digest);
             if writer.write_all(&encoded.records).await.is_err() {
                 return;
             }
             last = Some(encoded.digest);
         }
-        match next_event(&mut policies, &sent).await {
+        match next_event(&mut policies, &sent, due).await {
             Event::Closed => return,
-            Event::Changed => retry = POLICY_RETRY,
-            Event::Refused(digest, reason) => {
-                if Some(digest) == last && reason == PolicyRefusal::NotApplied.code() {
-                    tokio::time::sleep(retry).await;
+            Event::Changed | Event::Nothing => {}
+            Event::Due => {
+                due = None;
+                last = None;
+            }
+            Event::NotApplied(digest) => {
+                if Some(digest) == last {
+                    failing = last;
+                    due = Some(tokio::time::Instant::now() + retry);
                     retry = (retry * 2).min(POLICY_RETRY_MAX);
-                    last = None;
                 }
             }
-            Event::Nothing => {}
         }
     }
 }
@@ -873,28 +886,40 @@ enum Event {
     Changed,
     /// They will not change again: the sink is stopping.
     Closed,
-    /// The observer refused a policy, with this digest and reason.
-    Refused([u8; 32], u16),
+    /// The observer could not put the policy with this digest in force.
+    NotApplied([u8; 32]),
     /// A refusal already taken.
     Nothing,
+    /// The time to send a policy not put in force again came.
+    Due,
 }
 
-/// Waits for the policy files to change or the observer to refuse a policy.
-async fn next_event(policies: &mut PolicyWatch, sent: &SentPolicies) -> Event {
+/// Waits for the policy files to change, the observer to refuse a policy, or
+/// `due` to pass.
+async fn next_event(
+    policies: &mut PolicyWatch,
+    sent: &SentPolicies,
+    due: Option<tokio::time::Instant>,
+) -> Event {
+    use std::task::Poll;
     let mut changed = std::pin::pin!(policies.changed());
-    let mut refused = std::pin::pin!(sent.next_refusal());
+    let mut refused = std::pin::pin!(sent.next_not_applied());
+    let mut sleep = std::pin::pin!(due.map(tokio::time::sleep_until));
     std::future::poll_fn(|cx| {
-        if let std::task::Poll::Ready(r) = changed.as_mut().poll(cx) {
-            return std::task::Poll::Ready(if r.is_ok() {
+        if let Poll::Ready(r) = changed.as_mut().poll(cx) {
+            return Poll::Ready(if r.is_ok() {
                 Event::Changed
             } else {
                 Event::Closed
             });
         }
-        refused.as_mut().poll(cx).map(|r| match r {
-            Some((digest, reason)) => Event::Refused(digest, reason),
-            None => Event::Nothing,
-        })
+        if let Poll::Ready(r) = refused.as_mut().poll(cx) {
+            return Poll::Ready(r.map_or(Event::Nothing, Event::NotApplied));
+        }
+        match sleep.as_mut().as_pin_mut() {
+            Some(sleep) => sleep.poll(cx).map(|()| Event::Due),
+            None => Poll::Pending,
+        }
     })
     .await
 }
@@ -902,14 +927,17 @@ async fn next_event(policies: &mut PolicyWatch, sent: &SentPolicies) -> Event {
 /// The policy the sandbox should have now, `None` to leave it as it is.
 fn wanted(policies: &mut PolicyWatch, known: &Known) -> Option<Encoded> {
     let all = policies.borrow_and_update();
-    let subject = Subject {
-        pod: known.pod.as_ref().map(|(ns, name)| (&**ns, &**name)),
-        sandbox: &known.sandbox,
-    };
     let mut kept = known
         .kept
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(all) = all.as_deref() else {
+        return kept.clone();
+    };
+    let subject = Subject {
+        pod: known.pod.as_ref().map(|(ns, name)| (&**ns, &**name)),
+        sandbox: &known.sandbox,
+    };
     match all.select(&subject) {
         Selection::One(encoded) => {
             *kept = Some(encoded.clone());
@@ -923,7 +951,7 @@ fn wanted(policies: &mut PolicyWatch, known: &Known) -> Option<Encoded> {
                 short(&known.sandbox),
                 names.join(", ")
             );
-            None
+            kept.clone()
         }
     }
 }
@@ -998,6 +1026,7 @@ fn short(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use creche_wire::policy::Refusal as PolicyRefusal;
     use creche_wire::{
         HEARTBEAT_LEN, HELLO_LEN, Header, HeartbeatRecord, HelloFlags, HelloRecord, Kind, VERSION,
     };
@@ -1217,7 +1246,7 @@ mod tests {
 
     /// A stream of sandbox `sb` under `policies`, received from `host`.
     fn policed(host: UnixStream, policies: Policies, tx: Output) -> tokio::task::JoinHandle<()> {
-        let (ptx, prx) = watch::channel(Arc::new(policies));
+        let (ptx, prx) = watch::channel(Some(Arc::new(policies)));
         // The sender lives as long as the stream: it is leaked for the test.
         std::mem::forget(ptx);
         let known = Known {
@@ -1346,7 +1375,7 @@ mod tests {
                 )
             };
             put_policy(&file, &text("/tmp/"));
-            let (ptx, prx) = watch::channel(Arc::new(Policies::load(tmp.path()).unwrap()));
+            let (ptx, prx) = watch::channel(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
             let (tx, _rx) = channel(8);
             let (mut guest, host) = UnixStream::pair().unwrap();
             let checks = Checks {
@@ -1387,7 +1416,7 @@ mod tests {
             within(guest.read_exact(&mut got)).await.unwrap();
             // The file goes: nothing is sent, the policy stays.
             std::fs::remove_file(&file).unwrap();
-            ptx.send_replace(Arc::new(Policies::load(tmp.path()).unwrap()));
+            ptx.send_replace(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
             let mut buf = [0; 64];
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), guest.read(&mut buf))
@@ -1396,7 +1425,7 @@ mod tests {
             );
             // A file selecting it again replaces it.
             put_policy(&file, &text("/var/"));
-            ptx.send_replace(Arc::new(Policies::load(tmp.path()).unwrap()));
+            ptx.send_replace(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
             let n = within(guest.read(&mut buf)).await.unwrap();
             assert!(n > 0);
             drop(guest);
@@ -1456,8 +1485,8 @@ mod tests {
                 r#"{"select": {"sandbox": "sb"}, "scope": "/", "default": "allow",
                     "mode": "audit", "rules": [{"action": "deny", "exec": "/tmp/"}]}"#,
             );
-            let (ptx, prx) = watch::channel(Arc::new(Policies::load(tmp.path()).unwrap()));
-            let all = Arc::clone(&ptx.borrow());
+            let (ptx, prx) = watch::channel(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
+            let all = Arc::clone(ptx.borrow().as_ref().unwrap());
             let Selection::One(want) = all.select(&Subject {
                 pod: None,
                 sandbox: "sb",
@@ -1488,7 +1517,7 @@ mod tests {
             // The file goes, and the observer connects again: it gets the
             // policy it had, not the empty one.
             std::fs::remove_file(&file).unwrap();
-            ptx.send_replace(Arc::new(Policies::load(tmp.path()).unwrap()));
+            ptx.send_replace(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
             let (mut guest, host) = UnixStream::pair().unwrap();
             let task = policed_with(host, prx, &kept, tx);
             guest.write_all(taking_hello().as_bytes()).await.unwrap();
@@ -1511,8 +1540,8 @@ mod tests {
                 r#"{"select": {"sandbox": "sb"}, "scope": "/", "default": "allow",
                     "mode": "audit", "rules": [{"action": "deny", "exec": "/tmp/"}]}"#,
             );
-            let (_ptx, prx) = watch::channel(Arc::new(Policies::load(tmp.path()).unwrap()));
-            let all = Arc::clone(&prx.borrow());
+            let (ptx, prx) = watch::channel(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
+            let all = Arc::clone(prx.borrow().as_ref().unwrap());
             let Selection::One(want) = all.select(&Subject {
                 pod: None,
                 sandbox: "sb",
@@ -1556,11 +1585,87 @@ mod tests {
                 assert_eq!(got, want.records);
                 assert!(start.elapsed() >= wait, "{:?} < {wait:?}", start.elapsed());
             }
+            // A new policy does not wait out the backoff.
+            let start = tokio::time::Instant::now();
+            guest
+                .write_all(refuse(want.digest, PolicyRefusal::NotApplied).as_bytes())
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            put_policy(
+                &tmp.path().join("sb.json"),
+                r#"{"select": {"sandbox": "sb"}, "scope": "/", "default": "allow",
+                    "mode": "audit", "rules": [{"action": "deny", "exec": "/var/"}]}"#,
+            );
+            ptx.send_replace(Some(Arc::new(Policies::load(tmp.path()).unwrap())));
+            let mut buf = [0; 8];
+            tokio::time::timeout(POLICY_RETRY_MAX * 2, guest.read_exact(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(start.elapsed() < POLICY_RETRY, "{:?}", start.elapsed());
             drop(guest);
             tokio::time::timeout(POLICY_RETRY_MAX, task)
                 .await
                 .unwrap()
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn the_kept_policy_stays_before_the_first_scan_and_while_files_disagree() {
+        let tmp = test_dir();
+        for (name, prefix) in [("a.json", "/tmp/"), ("b.json", "/var/")] {
+            put_policy(
+                &tmp.path().join(name),
+                &format!(
+                    r#"{{"select": {{"sandbox": "sb"}}, "scope": "/", "default": "allow",
+                        "mode": "audit", "rules": [{{"action": "deny", "exec": "{prefix}"}}]}}"#
+                ),
+            );
+        }
+        let kept = crate::policy::empty();
+        let known = Known {
+            pod: None,
+            sandbox: Arc::from("sb"),
+            kept: Arc::new(std::sync::Mutex::new(Some(kept.clone()))),
+        };
+        let both = Some(Arc::new(Policies::load(tmp.path()).unwrap()));
+        let (_ptx, mut prx) = watch::channel(both);
+        assert_eq!(wanted(&mut prx, &known), Some(kept.clone()));
+        let (_ptx, mut prx) = watch::channel(None);
+        assert_eq!(wanted(&mut prx, &known), Some(kept));
+        *known.kept.lock().unwrap() = None;
+        assert_eq!(wanted(&mut prx, &known), None);
+    }
+
+    #[test]
+    fn no_policies_are_published_until_a_scan_completes() {
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        runtime().block_on(async {
+            tokio::time::pause();
+            let tmp = test_dir();
+            let file = tmp.path().join("sb.json");
+            put_policy(
+                &file,
+                r#"{"select": {"sandbox": "sb"}, "scope": "/", "default": "deny",
+                    "mode": "audit", "rules": []}"#,
+            );
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut rx = watch_policies(tmp.path().to_path_buf()).await;
+            assert!(rx.borrow_and_update().is_none());
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            tokio::time::timeout(POLICY_RELOAD * 3, rx.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                rx.borrow()
+                    .as_deref()
+                    .is_some_and(|p| *p != Policies::default())
+            );
         });
     }
 
@@ -1764,7 +1869,10 @@ mod tests {
             tokio::time::pause();
             let tmp = test_dir();
             let mut rx = watch_policies(tmp.path().to_path_buf()).await;
-            assert_eq!(**rx.borrow_and_update(), Policies::default());
+            assert_eq!(
+                rx.borrow_and_update().as_deref(),
+                Some(&Policies::default())
+            );
             // Unchanged files change nothing.
             tokio::time::sleep(POLICY_RELOAD * 2).await;
             assert!(!rx.has_changed().unwrap());
@@ -1778,7 +1886,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_ne!(**rx.borrow(), Policies::default());
+            assert_ne!(rx.borrow().as_deref(), Some(&Policies::default()));
         });
     }
 

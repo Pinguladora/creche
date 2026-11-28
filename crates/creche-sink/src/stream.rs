@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use creche_wire::policy::Refusal as PolicyRefusal;
 use creche_wire::{Body, DecodeError, HelloFlags, Kind, Record, Records};
 
 use crate::audit::Chain;
@@ -114,24 +115,31 @@ fn render(
             Some(guard.hello(flags.contains(HelloFlags::GUARDED), observed_ns))
         }
         (Body::PolicyApplied { digest }, _, Some(sent)) => Some(sent.contains(digest)),
-        (Body::PolicyRefused { digest, reason }, _, Some(sent)) => {
-            sent.refused(*digest, *reason);
-            None
-        }
         _ => None,
     };
     json::render_judged(origin, record, task, cgroup, judged, observed_ns, seq, out);
 }
 
+/// Passes a `not_applied` refusal in `record` to `sent`, whatever the output
+/// format: the sender sends that policy again.
+fn note_refusal(record: &Record<'_>, sent: Option<&SentPolicies>) {
+    if let (Body::PolicyRefused { digest, reason }, Some(sent)) = (&record.body, sent)
+        && *reason == PolicyRefusal::NotApplied.code()
+    {
+        sent.not_applied(*digest);
+    }
+}
+
 /// The digests of the last policies sent on a connection, newest last, and
-/// the last policy the observer refused, for the sender to act on.
+/// the last policy the observer could not put in force, for the sender to
+/// send again.
 #[derive(Clone, Debug, Default)]
 pub struct SentPolicies(Arc<SentInner>);
 
 #[derive(Debug, Default)]
 struct SentInner {
     recent: std::sync::Mutex<std::collections::VecDeque<[u8; 32]>>,
-    refused: std::sync::Mutex<Option<([u8; 32], u16)>>,
+    not_applied: std::sync::Mutex<Option<[u8; 32]>>,
     refusal: tokio::sync::Notify,
 }
 
@@ -163,21 +171,23 @@ impl SentPolicies {
             .contains(digest)
     }
 
-    /// Notes that the observer refused the policy with `digest`, for `reason`.
-    pub fn refused(&self, digest: [u8; 32], reason: u16) {
+    /// Notes that the observer could not put the policy with `digest` in
+    /// force. The observer takes policies in order, so the last such refusal
+    /// is the one that counts.
+    pub fn not_applied(&self, digest: [u8; 32]) {
         *self
             .0
-            .refused
+            .not_applied
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((digest, reason));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(digest);
         self.0.refusal.notify_one();
     }
 
-    /// Waits for a refusal, then takes it.
-    pub async fn next_refusal(&self) -> Option<([u8; 32], u16)> {
+    /// Waits for a `not_applied` refusal, then takes it.
+    pub async fn next_not_applied(&self) -> Option<[u8; 32]> {
         self.0.refusal.notified().await;
         self.0
-            .refused
+            .not_applied
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -396,7 +406,7 @@ fn write_all(
 ) -> Result<usize, DecodeError> {
     match format {
         Format::Json => render_all(buf, origin, observed_ns, state, out),
-        Format::Raw => frame_all(buf, origin.id(), out),
+        Format::Raw => frame_all(buf, origin.id(), state.policies_sent.as_ref(), out),
     }
 }
 
@@ -415,6 +425,7 @@ fn render_all(
             .and_then(from_guest)
             .inspect_err(|_| opened(state, false))?;
         opened(state, matches!(record.body, Body::Hello { .. }));
+        note_refusal(&record, state.policies_sent.as_ref());
         let pid = record.header.pid;
         match record.body {
             Body::Task { context, cgroup } => {
@@ -480,10 +491,15 @@ fn from_guest(record: Record<'_>) -> Result<Record<'_>, DecodeError> {
 /// Validates the complete records in `buf`, writes them as one frame (see
 /// [`Format::Raw`]) and returns the bytes they took. Writes nothing when no
 /// record is complete yet.
-fn frame_all(buf: &[u8], sandbox: &str, out: &mut Vec<u8>) -> Result<usize, DecodeError> {
+fn frame_all(
+    buf: &[u8],
+    sandbox: &str,
+    sent: Option<&SentPolicies>,
+    out: &mut Vec<u8>,
+) -> Result<usize, DecodeError> {
     let mut records = Records::new(buf);
     for record in &mut records {
-        record.and_then(from_guest)?;
+        note_refusal(&record.and_then(from_guest)?, sent);
     }
     let used = records.consumed();
     if used > 0 {
@@ -556,6 +572,34 @@ mod tests {
         assert!(!sent.contains(&[0; 32]));
         assert!(sent.contains(&[1; 32]));
         assert!(sent.contains(&[8; 32]));
+    }
+
+    #[test]
+    fn a_not_applied_refusal_reaches_the_sender_in_every_format_and_others_do_not() {
+        use creche_wire::policy::{POLICY_REFUSED_LEN, PolicyRefusedRecord};
+        let refuse = |digest, reason: PolicyRefusal| PolicyRefusedRecord {
+            header: Header::for_observer(Kind::PolicyRefused, POLICY_REFUSED_LEN, 9, 2),
+            digest,
+            reason: reason.code(),
+            reserved: [0; 6],
+        };
+        for format in [Format::Json, Format::Raw] {
+            let sent = SentPolicies::default();
+            let mut decoder = StreamDecoder::new(format).with_policies_sent(sent.clone());
+            let mut records = refuse([1; 32], PolicyRefusal::NotApplied)
+                .as_bytes()
+                .to_vec();
+            records.extend_from_slice(refuse([2; 32], PolicyRefusal::TooManyRules).as_bytes());
+            let mut out = Vec::new();
+            decoder
+                .feed_at(&records, &"sb".into(), 7, &mut out)
+                .unwrap();
+            assert_eq!(
+                *sent.0.not_applied.lock().unwrap(),
+                Some([1; 32]),
+                "{format:?}"
+            );
+        }
     }
 
     #[test]

@@ -217,7 +217,9 @@ the pipelines they already feed.
   `crates/creche-sink/src/policy.rs` for the format). The sink sends the
   selected policy after the observer's hello, again when the file changes, and
   a sandbox no file selects an empty one. More than one file selecting a sandbox
-  sends none, and a sandbox no file selects any more keeps the policy it has.
+  sends no new one, and a sandbox no file selects any more keeps the policy it
+  has. Until DIR is read once in full, no sandbox gets a policy. A policy the
+  observer could not put in force is sent again after 1 s, doubling up to 60 s.
   Only root or the sink's user may be able to write DIR or a policy file, or
   it is not read. Unknown keys, enforce mode (until a policy can be replaced
   atomically) and prefix rules of more than 32 different lengths are refused.
