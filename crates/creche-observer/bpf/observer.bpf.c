@@ -701,8 +701,13 @@ static __always_inline int decide(struct policy_cfg *c, struct rule_val *r, stru
 }
 
 /* Path hashing, shared with crates/creche-observer/src/policy.rs (path_hash):
- * 8 bytes at a time, little-endian, each word mixed into the state, then the
- * bytes of a partial last word, zero-padded, then the length. */
+ * 8 bytes at a time, little-endian, each word folded into the state with one
+ * multiply, then the bytes of a partial last word, zero-padded, then the
+ * length, through a full mix. A hit is checked against the rule's bytes, so the
+ * hash only has to spread paths, not resist crafted ones. */
+#define WORD_MUL 0x9e3779b97f4a7c15ULL
+#define WORDS_PER_STEP 4
+
 static __always_inline __u64 mix(__u64 x)
 {
 	x ^= x >> 33;
@@ -724,21 +729,25 @@ struct {
 	__type(value, struct path_hashes);
 } path_hashes SEC(".maps");
 
-/* Hashing a path, a word per step. */
+/* Hashing a path, WORDS_PER_STEP words per step. */
 struct hash_walk {
 	const char *path;
 	struct path_hashes *hs;
 	__u64 len; /* bytes to hash, NUL excluded */
 };
 
-/* One word of a path. A bpf_loop callback, so the verifier checks it once.
- * Returns 1 to stop. */
-static long hash_word(__u64 word, struct hash_walk *w)
+/* WORDS_PER_STEP words of a path. A bpf_loop callback, so the verifier checks
+ * it once, and a call per 32 bytes. Returns 1 to stop. */
+static long hash_word(__u64 step, struct hash_walk *w)
 {
-	__u64 i = word & (PATH_WORDS - 1);
+	for (int b = 0; b < WORDS_PER_STEP; b++) {
+		__u64 i = (step * WORDS_PER_STEP + b) & (PATH_WORDS - 1);
 
-	w->hs->at[i + 1] = mix(w->hs->at[i] ^ *(__u64 *)(w->path + i * 8));
-	return i * 8 + 8 >= w->len;
+		if (i * 8 >= w->len)
+			return 1;
+		w->hs->at[i + 1] = (w->hs->at[i] ^ *(__u64 *)(w->path + i * 8)) * WORD_MUL;
+	}
+	return step * WORDS_PER_STEP * 8 + WORDS_PER_STEP * 8 >= w->len;
 }
 
 /* The hash of the first len bytes of path, from the word states in hs. */
@@ -748,11 +757,11 @@ static __always_inline __u64 prefix_hash(struct path_hashes *hs, const char *pat
 	__u64 x = hs->at[q];
 
 	if (r)
-		x = mix(x ^ (*(__u64 *)(path + q * 8) & ((1ULL << (r * 8)) - 1)));
+		x = (x ^ (*(__u64 *)(path + q * 8) & ((1ULL << (r * 8)) - 1))) * WORD_MUL;
 	return mix(x ^ len);
 }
 
-/* Comparing a rule's path with the path matched, a word per step. */
+/* Comparing a rule's path with the path matched. */
 struct path_cmp {
 	const char *a;
 	const char *b;
@@ -760,16 +769,24 @@ struct path_cmp {
 	__u8 differ;
 };
 
-static long cmp_word(__u64 word, struct path_cmp *c)
+/* WORDS_PER_STEP words of the two paths. A bpf_loop callback. Returns 1 to
+ * stop. */
+static long cmp_word(__u64 step, struct path_cmp *c)
 {
-	__u64 i = word & (PATH_WORDS - 1), left = c->len - i * 8;
-	__u64 mask = left >= 8 ? ~0ULL : (1ULL << (left * 8)) - 1;
+	for (int b = 0; b < WORDS_PER_STEP; b++) {
+		__u64 i = (step * WORDS_PER_STEP + b) & (PATH_WORDS - 1), left;
+		__u64 mask;
 
-	if ((*(__u64 *)(c->a + i * 8) ^ *(__u64 *)(c->b + i * 8)) & mask) {
-		c->differ = 1;
-		return 1;
+		if (i * 8 >= c->len)
+			return 1;
+		left = c->len - i * 8;
+		mask = left >= 8 ? ~0ULL : (1ULL << (left * 8)) - 1;
+		if ((*(__u64 *)(c->a + i * 8) ^ *(__u64 *)(c->b + i * 8)) & mask) {
+			c->differ = 1;
+			return 1;
+		}
 	}
-	return i * 8 + 8 >= c->len;
+	return step * WORDS_PER_STEP * 8 + WORDS_PER_STEP * 8 >= c->len;
 }
 
 /* The rule found for key k, when its path is the first k.len bytes of path. */
@@ -783,7 +800,7 @@ static __always_inline struct rule_val *rule_for(struct path_key *k, const char 
 	c.a = found->path;
 	c.b = path;
 	c.len = k->len;
-	bpf_loop(PATH_WORDS, cmp_word, &c, 0);
+	bpf_loop(PATH_WORDS / WORDS_PER_STEP, cmp_word, &c, 0);
 	return c.differ ? 0 : &found->v;
 }
 
@@ -830,7 +847,7 @@ static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 ta
 	hs->at[0] = HASH_SEED;
 	w.hs = hs;
 	w.len = need;
-	bpf_loop(PATH_WORDS, hash_word, &w, 0);
+	bpf_loop(PATH_WORDS / WORDS_PER_STEP, hash_word, &w, 0);
 	if (whole) {
 		k.exact = 1;
 		k.len = len;

@@ -22,22 +22,24 @@ pub const PREFIX_LENS: usize = 32;
 pub const DEFAULT_RULE: u16 = u16::MAX;
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const WORD_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// The hash the BPF side computes over a path: 8 bytes at a time, as
-/// little-endian words, each mixed into the state, then the zero-padded bytes
-/// of a partial last word, then the length. A path can be chosen to hash like
-/// a rule's, so the BPF side compares the bytes on a hit.
+/// little-endian words, each folded into the state with one multiply, then the
+/// zero-padded bytes of a partial last word, then the length, through a full
+/// mix. A path can be chosen to hash like a rule's, so the BPF side compares the
+/// bytes on a hit, and the hash only has to spread paths.
 #[must_use]
 pub fn path_hash(path: &[u8]) -> u64 {
     let (words, rest) = path.as_chunks::<8>();
     let mut h = HASH_SEED;
     for word in words {
-        h = mix(h ^ u64::from_le_bytes(*word));
+        h = (h ^ u64::from_le_bytes(*word)).wrapping_mul(WORD_MUL);
     }
     if !rest.is_empty() {
         let mut w = [0; 8];
         w[..rest.len()].copy_from_slice(rest);
-        h = mix(h ^ u64::from_le_bytes(w));
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(WORD_MUL);
     }
     mix(h ^ path.len() as u64)
 }
@@ -152,6 +154,19 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// Which of exec, open and connect the policy checks: those it has rules
+    /// for, or all when it denies by default.
+    #[must_use]
+    pub fn hooks(&self) -> [bool; 3] {
+        let deny = self.config.default_deny == 1;
+        let paths = |target: Target| self.config.path_targets & (1 << target.code()) != 0;
+        [
+            deny || paths(Target::Exec),
+            deny || paths(Target::Open),
+            deny || self.config.net_rules == 1,
+        ]
+    }
+
     /// Whether the policy has nothing to check: no rule and allow by default.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -545,20 +560,21 @@ mod tests {
         // L2 runs check it end to end).
         for (path, hash) in [
             (&b""[..], 0xecba_3df2_c338_3c52),
-            (&b"a"[..], 0x7f1b_6703_c1ad_c1f2),
-            (&b"/usr/bin"[..], 0x96c0_df6c_70cc_8299),
-            (&b"/usr/bin/"[..], 0xc43d_9c73_ecb5_ee28),
-            (&b"/etc/shadow"[..], 0x0944_3fad_279f_b086),
+            (&b"a"[..], 0x3e1c_c211_0211_b9f9),
+            (&b"/usr/bin"[..], 0xabe4_c575_99b9_9397),
+            (&b"/usr/bin/"[..], 0x9037_7926_229e_8908),
+            (&b"/etc/shadow"[..], 0x35de_747a_df13_2628),
         ] {
             assert_eq!(path_hash(path), hash, "{path:?}");
         }
         assert_eq!(path_hash(b""), mix(HASH_SEED));
-        assert_eq!(path_hash(b"a"), mix(mix(HASH_SEED ^ 0x61) ^ 1));
+        let fold = |h: u64, w: u64| (h ^ w).wrapping_mul(WORD_MUL);
+        assert_eq!(path_hash(b"a"), mix(fold(HASH_SEED, 0x61) ^ 1));
         let eight = u64::from_le_bytes(*b"/usr/bin");
-        assert_eq!(path_hash(b"/usr/bin"), mix(mix(HASH_SEED ^ eight) ^ 8));
+        assert_eq!(path_hash(b"/usr/bin"), mix(fold(HASH_SEED, eight) ^ 8));
         assert_eq!(
             path_hash(b"/usr/bin/"),
-            mix(mix(mix(HASH_SEED ^ eight) ^ 0x2f) ^ 9)
+            mix(fold(fold(HASH_SEED, eight), 0x2f) ^ 9)
         );
         assert_ne!(path_hash(b"/a"), path_hash(b"/a\0"));
     }
@@ -592,6 +608,36 @@ mod tests {
         assert!(!compiled(&[], Action::Deny).is_empty());
         assert!(!compiled(&[exec], Action::Allow).is_empty());
         assert!(!compiled(&[net], Action::Allow).is_empty());
+    }
+
+    #[test]
+    fn only_the_hooks_a_policy_needs_are_attached() {
+        let exec = path(Action::Allow, Target::Exec, b"/bin/sh");
+        let open = path(Action::Deny, Target::Open, b"/etc/");
+        let net = rule(&Rule {
+            action: Action::Deny,
+            target: Target::Connect,
+            matcher: Matcher::Net {
+                addr: "10.0.0.0".parse().unwrap(),
+                prefix_bits: 8,
+                port_lo: 0,
+                port_hi: 1,
+            },
+        });
+        assert_eq!(
+            compiled(std::slice::from_ref(&exec), Action::Allow).hooks(),
+            [true, false, false]
+        );
+        assert_eq!(
+            compiled(&[open], Action::Allow).hooks(),
+            [false, true, false]
+        );
+        assert_eq!(
+            compiled(&[net], Action::Allow).hooks(),
+            [false, false, true]
+        );
+        assert_eq!(compiled(&[exec], Action::Deny).hooks(), [true; 3]);
+        assert_eq!(compiled(&[], Action::Allow).hooks(), [false; 3]);
     }
 
     #[test]

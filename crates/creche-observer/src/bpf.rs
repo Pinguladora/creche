@@ -55,7 +55,8 @@ struct PolicyProbes {
     config: Array<MapData, [u8; size_of::<Config>()]>,
     paths: HashMap<MapData, [u8; 16], [u8; size_of::<PathValue>()]>,
     nets: LpmTrie<MapData, NetData, [u8; 8]>,
-    hooks: Vec<LsmLink>,
+    /// The links of the [`POLICY_LSM`] programs, in that order, while attached.
+    hooks: [Option<LsmLink>; 3],
     mkdir: Option<BtfTracePointLink>,
 }
 
@@ -200,7 +201,7 @@ impl Probes {
         off.active = 0;
         p.config.set(0, to_array(off.as_bytes())?, 0)?;
         if compiled.is_empty() {
-            p.hooks.clear();
+            p.hooks = Default::default();
             p.mkdir = None;
             return Ok(());
         }
@@ -228,7 +229,7 @@ impl Probes {
             let scope = std::str::from_utf8(scope).unwrap_or_default();
             fs::metadata(cgroup_root.join(scope.trim_start_matches('/'))).map_or(0, |m| m.ino())
         };
-        p.attach(ebpf)?;
+        p.attach(ebpf, compiled.hooks())?;
         let mut on = compiled.config;
         on.scope_id = scope_id(&on);
         p.config.set(0, to_array(on.as_bytes())?, 0)?;
@@ -308,19 +309,24 @@ fn load_policy(ebpf: &mut Ebpf, btf: &Btf) -> Result<PolicyProbes> {
         config: Array::try_from(take_map(ebpf, "policy")?)?,
         paths: HashMap::try_from(take_map(ebpf, "policy_paths")?)?,
         nets: LpmTrie::try_from(take_map(ebpf, "policy_nets")?)?,
-        hooks: Vec::new(),
+        hooks: Default::default(),
         mkdir: None,
     })
 }
 
 impl PolicyProbes {
-    /// Attaches the policy programs, if they are not attached.
-    fn attach(&mut self, ebpf: &mut Ebpf) -> Result<()> {
-        if self.hooks.is_empty() {
-            for (name, _) in POLICY_LSM {
+    /// Attaches the policy programs `needed` says the policy checks, in
+    /// [`POLICY_LSM`] order, and detaches the others, so an action no rule or
+    /// default applies to costs nothing.
+    fn attach(&mut self, ebpf: &mut Ebpf, needed: [bool; 3]) -> Result<()> {
+        for ((name, _), (link, needed)) in POLICY_LSM.iter().zip(self.hooks.iter_mut().zip(needed))
+        {
+            if !needed {
+                *link = None;
+            } else if link.is_none() {
                 let prog: &mut Lsm = program(ebpf, name)?.try_into()?;
                 let id = prog.attach()?;
-                self.hooks.push(prog.take_link(id)?);
+                *link = Some(prog.take_link(id)?);
             }
         }
         if self.mkdir.is_none() {
