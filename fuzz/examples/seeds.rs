@@ -56,6 +56,24 @@ fn main() {
     let open_len = u32::try_from(PATH_LEN).unwrap().to_ne_bytes();
     let open = record(Kind::OpenWrite, &[&open_len, &control[..PATH_LEN]]);
     let fork = record(Kind::Fork, &[&1_u32.to_ne_bytes(), &[0; 4]]);
+    // A DNS query whose name is at its longest, every byte escaped.
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for len in [63, 63, 63, 61] {
+        query.push(len);
+        query.extend((0..len).map(|i| [b'"', b'\\', 0x01][usize::from(i) % 3]));
+    }
+    query.extend_from_slice(&[0, 0, 16, 0, 1]);
+    let udp = record(
+        Kind::UdpSend,
+        &[
+            &10_u16.to_ne_bytes(),
+            &53_u16.to_ne_bytes(),
+            &[0xfd; 16],
+            &u16::try_from(query.len()).unwrap().to_ne_bytes(),
+            &[0; 2],
+            &query,
+        ],
+    );
     // The task's cgroup, described first: the longest path and every label at
     // its longest, with values JSON must escape.
     let keys: Vec<String> = (0..MAX_LABELS)
@@ -73,7 +91,8 @@ fn main() {
         sample::stream(8),
         [task.clone(), exec].concat(),
         [task.clone(), fork.clone(), open].concat(),
-        [cgroup, task, fork].concat(),
+        [cgroup, task.clone(), fork].concat(),
+        [task, udp].concat(),
     ];
 
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus");

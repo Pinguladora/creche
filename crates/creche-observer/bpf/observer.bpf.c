@@ -1302,3 +1302,230 @@ int policy_mkdir(__u64 *ctx)
 		note_scope(next, cg, path);
 	return 0;
 }
+
+/* UDP sends (ADR 0022), seen as the kernel hands each datagram to IP: built,
+ * with its final destination and data in kernel memory, which the sending
+ * process can no longer change. A record per process and destination per dedup
+ * window, and for port 53 per question too, with the start of the query.
+ * Always deduplicated: a socket can send to one destination thousands of times
+ * a second. */
+#define DNS_PORT 53
+#define IPPROTO_UDP 17
+#define IPPROTO_UDPLITE 136
+#define UDP_HLEN 8
+
+struct udp_key {
+	__u32 tgid;
+	__u16 family;
+	__u16 port;
+	__u8 addr[16];
+	/* For port 53, a hash of the query without its id. */
+	__u64 query;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct udp_key);
+	__type(value, __u64);
+} udp_seen SEC(".maps");
+
+/* Whether k was reported within the dedup window. Notes it now if not. */
+static __always_inline int udp_seen_lately(struct udp_key *k)
+{
+	__u64 now = bpf_ktime_get_boot_ns(), *last = bpf_map_lookup_elem(&udp_seen, k);
+
+	if (last && now - *last < dedup_window_ns)
+		return 1;
+	bpf_map_update_elem(&udp_seen, k, &now, BPF_ANY);
+	return 0;
+}
+
+/* A query reported: when, and its bytes, its id zeroed. The process chooses the
+ * bytes, and could choose two queries with one hash: a query counts as seen
+ * only when its bytes are the same, not only its hash. */
+struct dns_seen_val {
+	__u64 at;
+	__u64 len;
+	__u8 query[DNS_LEN];
+};
+
+/* Queries reported, by process, destination and hash. Evicting one early only
+ * reports it again. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct udp_key);
+	__type(value, struct dns_seen_val);
+} dns_seen SEC(".maps");
+
+#define QUERY_WORDS (DNS_LEN / 8)
+_Static_assert(DNS_LEN % 8 == 0, "queries are hashed and compared by words");
+
+/* A hash of the n bytes of q, past them zero. */
+static __always_inline __u64 query_hash(const __u8 *q, __u64 n)
+{
+	__u64 h = HASH_SEED;
+
+	for (int i = 0; i < QUERY_WORDS; i++) {
+		if ((__u64)i * 8 >= n)
+			break;
+		h = (h ^ *(const __u64 *)(q + i * 8)) * WORD_MUL;
+	}
+	return mix(h ^ n);
+}
+
+/* Whether a and b, each n bytes and zero past them, are the same. */
+static __always_inline int same_query(const __u8 *a, const __u8 *b, __u64 n)
+{
+	for (int i = 0; i < QUERY_WORDS; i++) {
+		if ((__u64)i * 8 >= n)
+			break;
+		if (*(const __u64 *)(a + i * 8) != *(const __u64 *)(b + i * 8))
+			return 0;
+	}
+	return 1;
+}
+
+/* Whether the query in q was reported to k's destination within the window.
+ * Notes it now if not. */
+static __always_inline int dns_seen_lately(struct udp_key *k, struct dns_seen_val *q)
+{
+	__u64 now = bpf_ktime_get_boot_ns();
+	struct dns_seen_val *v = bpf_map_lookup_elem(&dns_seen, k);
+
+	if (v && now - v->at < dedup_window_ns && v->len == q->len && same_query(v->query, q->query, q->len))
+		return 1;
+	q->at = now;
+	bpf_map_update_elem(&dns_seen, k, q, BPF_ANY);
+	return 0;
+}
+
+_Static_assert(DNS_LEN <= 511, "udp_datagram masks the length with 511");
+
+/* Build areas for DNS records and their queries, too big for the stack,
+ * sync_task building in scratch. One per program, at its family: a program can
+ * be preempted, and the other one run on the CPU meanwhile must not overwrite
+ * its query. The kernel does not run a program again on a CPU where it is
+ * preempted. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	__type(value, struct ev_udp_send);
+} udp_buf SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	__type(value, struct dns_seen_val);
+} dns_buf SEC(".maps");
+
+static __always_inline void fill_udp(struct ev_udp_send *e, const struct udp_key *k, __u64 n)
+{
+	e->family = k->family;
+	e->dport = k->port;
+	__builtin_memcpy(e->daddr, k->addr, sizeof(e->daddr));
+	e->payload_len = n;
+	e->reserved = 0;
+}
+
+/* Reports skb if it is a UDP datagram: its IP header at the network header, its
+ * UDP header at the transport header, both in the linear part. */
+static __always_inline int udp_datagram(struct sk_buff *skb, int v6)
+{
+	struct udp_key k = {};
+	struct sock *sk;
+	unsigned char *head;
+	__u64 start, end, n = 0, wake;
+	struct ev_udp_send *e;
+	struct dns_seen_val *q;
+	__u16 ports[2];
+	__u32 slot;
+	__u8 id[2];
+
+	if (stage == STAGE_ATTACH)
+		return 0;
+	sk = skb->sk;
+	if (!sk || (sk->sk_protocol != IPPROTO_UDP && sk->sk_protocol != IPPROTO_UDPLITE))
+		return 0;
+	head = skb->head;
+	if (bpf_probe_read_kernel(ports, sizeof(ports), head + skb->transport_header))
+		return 0;
+	k.port = __builtin_bswap16(ports[1]);
+	if (!k.port)
+		return 0;
+	k.tgid = bpf_get_current_pid_tgid() >> 32;
+	k.family = v6 ? AF_INET6 : AF_INET;
+	/* daddr: at 16 in an IPv4 header, at 24 in an IPv6 one. */
+	if (bpf_probe_read_kernel(k.addr, v6 ? 16 : 4, head + skb->network_header + (v6 ? 24 : 16)))
+		return 0;
+	if (k.port != DNS_PORT) {
+		if (udp_seen_lately(&k))
+			return 0;
+		sync_task();
+		if (stage == STAGE_LOGIC)
+			return 0;
+		/* No payload: the record is its fixed part, written in place. */
+		wake = wake_flags();
+		e = bpf_ringbuf_reserve(&events, __builtin_offsetof(struct ev_udp_send, payload), 0);
+		if (!e) {
+			count_drop();
+			return 0;
+		}
+		fill_hdr(&e->hdr, EV_UDP_SEND, __builtin_offsetof(struct ev_udp_send, payload));
+		fill_udp(e, &k, 0);
+		bpf_ringbuf_submit(e, wake);
+		return 0;
+	}
+	slot = v6;
+	e = bpf_map_lookup_elem(&udp_buf, &slot);
+	q = bpf_map_lookup_elem(&dns_buf, &slot);
+	if (!e || !q)
+		return 0;
+	/* The query is what follows the UDP header in the linear part. Data the
+	 * kernel keeps in pages (spliced) is not read: the send has no name. */
+	start = (__u64)skb->transport_header + UDP_HLEN;
+	end = (__u64)(skb->data - head) + skb->len - skb->data_len;
+	if (end > start)
+		n = end - start;
+	if (n > DNS_LEN)
+		n = DNS_LEN;
+	__builtin_memset(q->query, 0, sizeof(q->query));
+	/* The mask changes nothing but bounds n for the verifier. */
+	if (n && bpf_probe_read_kernel(q->query, n & 511, head + start))
+		n = 0;
+	q->len = n;
+	/* The id differs on every query, asked again or not. */
+	id[0] = q->query[0];
+	id[1] = q->query[1];
+	q->query[0] = 0;
+	q->query[1] = 0;
+	k.query = query_hash(q->query, n);
+	if (dns_seen_lately(&k, q))
+		return 0;
+	sync_task();
+	fill_hdr(&e->hdr, EV_UDP_SEND, 0);
+	fill_udp(e, &k, n);
+	__builtin_memcpy(e->payload, q->query, sizeof(e->payload));
+	e->payload[0] = id[0];
+	e->payload[1] = id[1];
+	output(e, __builtin_offsetof(struct ev_udp_send, payload) + n);
+	return 0;
+}
+
+/* int ip_send_skb(struct net *net, struct sk_buff *skb) and
+ * int ip6_send_skb(struct sk_buff *skb): every UDP datagram, corked or not,
+ * from a connected socket or not, goes out through one of them. */
+SEC("fentry/ip_send_skb")
+int on_udp_send(__u64 *ctx)
+{
+	return udp_datagram((void *)ctx[1], 0);
+}
+
+SEC("fentry/ip6_send_skb")
+int on_udp6_send(__u64 *ctx)
+{
+	return udp_datagram((void *)ctx[0], 1);
+}

@@ -104,6 +104,7 @@ fn is_process(kind: u16) -> bool {
         Kind::Fork,
         Kind::Exit,
         Kind::Connect,
+        Kind::UdpSend,
         Kind::OpenWrite,
         Kind::Task,
     ]

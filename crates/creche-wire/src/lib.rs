@@ -31,7 +31,7 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 pub mod policy;
 
 /// Wire format version, sent in the hello record.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Length of a task command name, including the NUL terminator.
 pub const COMM_LEN: usize = 16;
 /// Maximum path length carried in a record.
@@ -51,6 +51,9 @@ pub const LABEL_KEY_LEN: usize = 32;
 pub const LABEL_VALUE_LEN: usize = 128;
 /// Room for labels in a cgroup record, each a key and a value, NUL-terminated.
 pub const LABELS_LEN: usize = MAX_LABELS * (LABEL_KEY_LEN + LABEL_VALUE_LEN + 2);
+/// Most bytes of a DNS query a UDP send record carries: the header, a name of
+/// 255 bytes, its type and class.
+pub const DNS_LEN: usize = 272;
 /// Upper bound on a record length. Anything larger means the stream is corrupt.
 pub const MAX_RECORD_LEN: usize = 4096;
 
@@ -72,6 +75,8 @@ pub enum Kind {
     OpenWrite,
     /// A process's context, new or changed.
     Task,
+    /// UDP datagrams were sent to a destination.
+    UdpSend,
     /// First record on every connection, from the observer.
     Hello,
     /// Periodic liveness and self-cost report, from the observer.
@@ -102,6 +107,7 @@ impl Kind {
             Self::OpenWrite => 5,
             Self::Task => 6,
             Self::Verdict => 7,
+            Self::UdpSend => 8,
             Self::Hello => 100,
             Self::Heartbeat => 101,
             Self::Cgroup => 102,
@@ -123,6 +129,7 @@ impl Kind {
             5 => Self::OpenWrite,
             6 => Self::Task,
             7 => Self::Verdict,
+            8 => Self::UdpSend,
             100 => Self::Hello,
             101 => Self::Heartbeat,
             102 => Self::Cgroup,
@@ -205,6 +212,26 @@ pub struct ConnectRecord {
     pub daddr: [u8; 16],
     /// Zero.
     pub reserved: u32,
+}
+
+/// Layout of a UDP send record. Sent truncated to the used part of `payload`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable)]
+pub struct UdpSendRecord {
+    /// Common header.
+    pub header: Header,
+    /// Address family (`AF_INET` or `AF_INET6`).
+    pub family: u16,
+    /// Destination port, host byte order.
+    pub dport: u16,
+    /// Destination address, the first 4 bytes for IPv4.
+    pub daddr: [u8; 16],
+    /// Bytes used in `payload`.
+    pub payload_len: u16,
+    /// Zero.
+    pub reserved: u16,
+    /// For port 53, the start of the datagram, as the kernel built it.
+    pub payload: [u8; DNS_LEN],
 }
 
 /// Layout of an open-for-write record. Sent truncated to the used part of `path`.
@@ -543,12 +570,21 @@ const _: () = {
     assert!(size_of::<ForkRecord>() == 24);
     assert!(size_of::<ExitRecord>() == 24);
     assert!(size_of::<ConnectRecord>() == 40);
+    assert!(size_of::<UdpSendRecord>() == 312);
+    assert!(offset_of!(UdpSendRecord, payload) == 40);
+    assert!(size_of::<UdpSendPrefix>() == offset_of!(UdpSendRecord, payload));
     assert!(size_of::<OpenRecord>() == 280);
     assert!(size_of::<ExecRecord>() == 824);
     assert!(size_of::<HelloRecord>() == 24);
     assert!(size_of::<HeartbeatRecord>() == 72);
     assert!(size_of::<CgroupPrefix>() == 32);
-    assert!(size_of::<CgroupPrefix>() + CGROUP_PATH_LEN + LABELS_LEN <= MAX_RECORD_LEN);
+    // Saturating: an overflow fails the check as well.
+    assert!(
+        size_of::<CgroupPrefix>()
+            .saturating_add(CGROUP_PATH_LEN)
+            .saturating_add(LABELS_LEN)
+            <= MAX_RECORD_LEN
+    );
     assert!(offset_of!(TaskRecord, cgroup) == 48);
     assert!(offset_of!(OpenRecord, path) == 20);
     assert!(offset_of!(ExecRecord, comm) == offset_of!(TaskRecord, comm));
@@ -643,6 +679,15 @@ pub enum Body<'a> {
         /// Destination port.
         port: u16,
     },
+    /// See [`UdpSendRecord`].
+    UdpSend {
+        /// Destination address, `None` for families other than IPv4 and IPv6.
+        addr: Option<IpAddr>,
+        /// Destination port.
+        port: u16,
+        /// The start of the datagram, for port 53. Bytes the process chose.
+        payload: &'a [u8],
+    },
     /// See [`OpenRecord`].
     OpenWrite {
         /// Absolute path of the opened file.
@@ -692,6 +737,34 @@ pub enum Body<'a> {
         /// The record bytes after the header.
         body: &'a [u8],
     },
+}
+
+/// The body of UDP send record `rec`, of length `len`.
+fn udp_send(rec: &[u8], len: u16) -> Result<Body<'_>, DecodeError> {
+    let kind = Kind::UdpSend;
+    let truncated = DecodeError::Truncated { kind, len };
+    let (u, payload) = UdpSendPrefix::read_from_prefix(rec).map_err(|_| truncated)?;
+    // The record ends right after the payload, so the two lengths agree.
+    if payload.len() > DNS_LEN || usize::from(u.payload_len) != payload.len() {
+        return Err(DecodeError::BadField { kind, len });
+    }
+    Ok(Body::UdpSend {
+        addr: ip_addr(u.family, u.daddr),
+        port: u.dport,
+        payload,
+    })
+}
+
+/// The fixed part of a UDP send record, before its payload.
+#[repr(C)]
+#[derive(FromBytes, KnownLayout, Immutable)]
+struct UdpSendPrefix {
+    header: Header,
+    family: u16,
+    dport: u16,
+    daddr: [u8; 16],
+    payload_len: u16,
+    reserved: u16,
 }
 
 /// The header and context at the start of task and exec records.
@@ -847,6 +920,7 @@ fn decode_body(kind: Kind, header: Header, rec: &[u8]) -> Result<Body<'_>, Decod
                 port: c.dport,
             }
         }
+        Kind::UdpSend => udp_send(rec, header.len)?,
         Kind::OpenWrite => {
             let path_len = field(offset_of!(OpenRecord, path_len), 4)?
                 .first_chunk()

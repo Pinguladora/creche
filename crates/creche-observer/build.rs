@@ -18,6 +18,7 @@ use std::process::Command;
 use creche_wire::policy::VerdictRecord;
 use creche_wire::{
     ConnectRecord, ExecRecord, ExitRecord, ForkRecord, Header, OpenRecord, TaskRecord,
+    UdpSendRecord,
 };
 
 /// C assertions that the structs in `wire.h` have the Rust layout.
@@ -28,6 +29,7 @@ fn layout_checks() -> Result<String, std::fmt::Error> {
         ("ev_fork", size_of::<ForkRecord>()),
         ("ev_exit", size_of::<ExitRecord>()),
         ("ev_connect", size_of::<ConnectRecord>()),
+        ("ev_udp_send", size_of::<UdpSendRecord>()),
         ("ev_open", size_of::<OpenRecord>()),
         ("ev_exec", size_of::<ExecRecord>()),
         ("ev_verdict", size_of::<VerdictRecord>()),
@@ -54,6 +56,15 @@ fn layout_checks() -> Result<String, std::fmt::Error> {
             "reserved",
             offset_of!(ConnectRecord, reserved),
         ),
+        ("ev_udp_send", "family", offset_of!(UdpSendRecord, family)),
+        ("ev_udp_send", "dport", offset_of!(UdpSendRecord, dport)),
+        ("ev_udp_send", "daddr", offset_of!(UdpSendRecord, daddr)),
+        (
+            "ev_udp_send",
+            "payload_len",
+            offset_of!(UdpSendRecord, payload_len),
+        ),
+        ("ev_udp_send", "payload", offset_of!(UdpSendRecord, payload)),
         ("ev_open", "path_len", offset_of!(OpenRecord, path_len)),
         ("ev_open", "path", offset_of!(OpenRecord, path)),
         ("ev_exec", "ppid", offset_of!(ExecRecord, ppid)),

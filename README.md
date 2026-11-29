@@ -86,10 +86,12 @@ kernel with BTF. They use a minimal header instead of libbpf or a generated
 
 ## Guest kernel requirements
 
-BTF (`CONFIG_DEBUG_INFO_BTF`), BPF JIT, tracepoints and, for connect and file-write
-events, fentry (`CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS`). Kata's default guest
-kernel has none of these, but its debug kernel has all of them. Without fentry the
-observer falls back to process events only.
+BTF (`CONFIG_DEBUG_INFO_BTF`), BPF JIT, tracepoints and, for connect, UDP send and
+file-write events, fentry (`CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS`). Kata's default
+guest kernel has none of these, but its debug kernel has all of them. Without fentry
+the observer falls back to process events only. IPv6 UDP sends are reported when
+IPv6 is built in: the observer finds `ip6_send_skb` in the kernel's own BTF, not
+in a module's.
 
 [`kernel/kata-guest-ebpf.conf`](kernel/kata-guest-ebpf.conf) is the minimum as a
 Kata config fragment, BPF LSM included (Kata's debug kernel has no BPF LSM). Built
@@ -174,7 +176,9 @@ the pipelines they already feed.
   `process.pid`, `process.parent_pid`, `process.real_user.id`,
   `process.executable.name`, `process.executable.path`, `process.command_args`
   (an array), `process.exit.code`, `file.path`, `destination.address`,
-  `destination.port`, `network.type`, `network.transport`, and
+  `destination.port`, `network.type`, `network.transport`, `dns.question.name`
+  (the name a UDP send to port 53 asks for, in presentation form, other bytes
+  escaped as `\DDD`), and
   `k8s.pod.name`, `k8s.namespace.name` and `k8s.pod.uid` for sandboxes that are
   pods. The rest are in the
   `creche.` namespace: `creche.sandbox.id`, `creche.k8s.unresolved` (why a
@@ -183,10 +187,13 @@ the pipelines they already feed.
   in the pod), `creche.cgroup.id`, `creche.cgroup.name`, `creche.cgroup.path`
   (from the cgroup v2 root), `creche.guest.agent.<key>` and
   `creche.cgroup.label_owner.uid` (an agent's labels, see above),
-  `creche.boot_time_ns` (the guest's boot-time clock) and
+  `creche.boot_time_ns` (the guest's boot-time clock),
+  `creche.dns.question.type` (`A`, `AAAA`, ... or `TYPEn`), `creche.dns.unparsed`
+  (a send to port 53 whose bytes are not a plain query, or were not seen) and
   the observer's own figures. Event names (`event.name`) are `creche.process.exec`,
   `creche.process.fork`, `creche.process.exit`, `creche.network.connect`,
-  `creche.file.open_write`, `creche.observer.hello` and
+  `creche.network.send` (UDP, once per process and destination per dedup
+  window, and per question for port 53), `creche.file.open_write`, `creche.observer.hello` and
   `creche.observer.heartbeat`. `observed_time_unix_nano` is the host's clock when
   the event arrived: the guest only knows its own boot time. A hello's
   `creche.observer.guarded` is the sink's verdict on the observer's claim, and
