@@ -171,6 +171,40 @@ static __always_inline void fill_hdr(struct ev_hdr *h, __u16 kind, __u16 len)
 	h->ts_ns = bpf_ktime_get_boot_ns();
 }
 
+/* Whether a record build on this CPU holds scratch_map. Programs run with
+ * migration disabled but may be preempted, and another program run meanwhile
+ * on the CPU must not build in the scratch the preempted one is filling, or
+ * the record it emits would mix the two. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} scratch_busy SEC(".maps");
+
+/* Takes this CPU's scratch until scratch_release, or returns 0 when a
+ * preempted program holds it. The record not built is counted as lost. */
+static __always_inline __u32 *scratch_hold(void)
+{
+	__u32 zero = 0;
+	__u32 *busy = bpf_map_lookup_elem(&scratch_busy, &zero);
+
+	if (!busy)
+		return 0;
+	if (__sync_val_compare_and_swap(busy, 0, 1)) {
+		count_drop();
+		return 0;
+	}
+	return busy;
+}
+
+/* Gives scratch back, after every use of it. */
+static __always_inline void scratch_release(__u32 *busy)
+{
+	__sync_fetch_and_and(busy, 0);
+}
+
+/* This CPU's scratch, for a program that holds it. */
 static __always_inline void *scratch(void)
 {
 	__u32 zero = 0;
@@ -231,16 +265,22 @@ static __always_inline struct sent_slot *sync_task(void)
 	struct sent_slot *s = slot_of(tgid);
 	struct task_ctx now = {};
 	struct ev_task *e;
-	long n;
+	__u32 *held;
+	long n, err;
 
 	if (!ep || !s)
 		return 0;
 	current_ctx(leader, &now);
 	if (s->tgid == tgid && s->epoch == *ep && same_ctx(&s->ctx, &now))
 		return s;
-	e = scratch();
-	if (!e)
+	held = scratch_hold();
+	if (!held)
 		return 0;
+	e = scratch();
+	if (!e) {
+		scratch_release(held);
+		return 0;
+	}
 	fill_hdr(&e->hdr, EV_TASK, 0);
 	__builtin_memcpy(&e->ppid, &now, sizeof(now));
 	n = bpf_probe_read_kernel_str(e->cgroup, sizeof(e->cgroup), t->cgroups->dfl_cgrp->kn->name);
@@ -248,7 +288,9 @@ static __always_inline struct sent_slot *sync_task(void)
 		n = 0;
 	if (n > CGROUP_LEN)
 		n = CGROUP_LEN;
-	if (output(e, __builtin_offsetof(struct ev_task, cgroup) + n))
+	err = output(e, __builtin_offsetof(struct ev_task, cgroup) + n);
+	scratch_release(held);
+	if (err)
 		return 0;
 	s->tgid = tgid;
 	s->epoch = *ep;
@@ -270,7 +312,8 @@ int on_exec(__u64 *ctx)
 	struct task_ctx now = {};
 	struct ev_exec *e;
 	unsigned long len;
-	long n;
+	__u32 *held;
+	long n, err;
 
 	if (stage == STAGE_ATTACH)
 		return 0;
@@ -281,9 +324,14 @@ int on_exec(__u64 *ctx)
 	 * the host does not know this process yet or must learn a new cgroup name. */
 	if (s->tgid != tgid || s->epoch != *ep || s->ctx.cgroup_id != now.cgroup_id)
 		sync_task();
-	e = scratch();
-	if (!e)
+	held = scratch_hold();
+	if (!held)
 		return 0;
+	e = scratch();
+	if (!e) {
+		scratch_release(held);
+		return 0;
+	}
 	fill_hdr(&e->hdr, EV_EXEC, 0);
 	__builtin_memcpy(&e->ppid, &now, sizeof(now));
 	n = bpf_probe_read_kernel_str(e->data, PATH_LEN, bprm->filename);
@@ -299,7 +347,9 @@ int on_exec(__u64 *ctx)
 		len = 0;
 	e->path_len = n;
 	e->args_len = len;
-	if (output(e, __builtin_offsetof(struct ev_exec, data) + n + (len & (ARGS_LEN - 1))))
+	err = output(e, __builtin_offsetof(struct ev_exec, data) + n + (len & (ARGS_LEN - 1)));
+	scratch_release(held);
+	if (err)
 		return 0;
 	if (s->tgid == tgid && s->epoch == *ep)
 		s->ctx = now;
@@ -513,6 +563,7 @@ int on_open(__u64 *ctx)
 {
 	struct file *f = (void *)ctx[0];
 	struct ev_open *e;
+	__u32 *held;
 	long n;
 
 	if (stage == STAGE_ATTACH)
@@ -522,17 +573,21 @@ int on_open(__u64 *ctx)
 	if (dedup_enabled && duplicate(f))
 		return 0;
 	sync_task();
-	e = scratch();
-	if (!e)
+	held = scratch_hold();
+	if (!held)
 		return 0;
-	fill_hdr(&e->hdr, EV_OPEN_WRITE, 0);
-	n = bpf_d_path(&f->f_path, e->path, sizeof(e->path));
-	if (n < 0)
-		n = 0;
-	if (n > PATH_LEN)
-		n = PATH_LEN;
-	e->path_len = n;
-	output(e, __builtin_offsetof(struct ev_open, path) + n);
+	e = scratch();
+	if (e) {
+		fill_hdr(&e->hdr, EV_OPEN_WRITE, 0);
+		n = bpf_d_path(&f->f_path, e->path, sizeof(e->path));
+		if (n < 0)
+			n = 0;
+		if (n > PATH_LEN)
+			n = PATH_LEN;
+		e->path_len = n;
+		output(e, __builtin_offsetof(struct ev_open, path) + n);
+	}
+	scratch_release(held);
 	return 0;
 }
 

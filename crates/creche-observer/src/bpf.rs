@@ -505,6 +505,7 @@ mod tests {
             "events",
             "drops",
             "scratch_map",
+            "scratch_busy",
             "dedup",
             "sent",
             "epoch",
