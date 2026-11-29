@@ -178,7 +178,7 @@ pub fn parse(text: &str) -> Result<(Select, Encoded), Invalid> {
     };
     let mode = match file.mode.as_str() {
         "audit" => Mode::Audit,
-        // The observer refuses it until a policy can be replaced atomically.
+        // The observer refuses it until it can enforce.
         "enforce" => return invalid("mode enforce is not supported yet"),
         other => return invalid(format!("mode {other:?} is not audit")),
     };

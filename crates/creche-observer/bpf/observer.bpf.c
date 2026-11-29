@@ -536,10 +536,18 @@ int on_open(__u64 *ctx)
 	return 0;
 }
 
-/* Policy (ADR 0021). The observer fills these maps when a policy arrives from
- * the host, and attaches the programs below only while the policy has
- * something to check. A process is in scope when its cgroup is the policy's
- * scope cgroup or below it. */
+/* Policy (ADR 0021). The observer fills new maps when a policy arrives from
+ * the host, then swaps them in, and attaches the programs below only while the
+ * policy has something to check. A process is in scope when its cgroup is the
+ * policy's scope cgroup or below it.
+ *
+ * A policy is swapped in whole. Its settings are a map of their own, put in
+ * force with one pointer update of `policy`, and they never change after but
+ * for the scope's id. Its rules are new maps too, in the slot of `policy_paths`
+ * and `policy_nets` its generation picks, so the rules of the policy in force
+ * are never touched. A check reads the settings, then the rules of their
+ * generation, then the settings again: unchanged, the two belong together,
+ * because the observer only refills a slot after a swap. */
 #define POLICY_SCOPE_LEN 256
 #define POLICY_RULES 1024
 #define ACT_ALLOW 0
@@ -565,6 +573,12 @@ int on_open(__u64 *ctx)
 
 /* Layouts shared with crates/creche-observer/src/policy.rs. */
 struct policy_cfg {
+	/* The scope cgroup's id, 0 until it exists. Set by the observer before
+	 * the policy is put in force, and by policy_mkdir when the scope is made
+	 * later, or made again. */
+	__u64 scope_id;
+	/* Numbers the policies, from 1. Its low bit picks the rules' slot. */
+	__u64 generation;
 	__u32 scope_level;
 	__u32 scope_len;
 	__u8 active;
@@ -602,13 +616,6 @@ struct net_key {
 	__u8 data[20]; /* the IP version, then the address */
 };
 
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct policy_cfg);
-} policy SEC(".maps");
-
 /* A path rule: what it does, and its path, compared on a hash hit. A path can
  * be chosen to hash like a rule's, so the hash alone only finds candidates. */
 struct path_rule {
@@ -618,11 +625,41 @@ struct path_rule {
 	char path[PATH_LEN];
 };
 
+/* An inner map's key and value, by size. Older clang emits a struct reached
+ * only through an inner map definition as a forward declaration, which has no
+ * size, so the loader could not read one from __type. */
+#define INNER_KV(k, v) __uint(key_size, sizeof(k)); __uint(value_size, sizeof(v))
+
+_Static_assert(sizeof(struct policy_cfg) == 384, "policy_cfg differs from Config");
+_Static_assert(sizeof(struct path_key) == 16, "path_key differs from PathKey");
+_Static_assert(sizeof(struct path_rule) == 272, "path_rule differs from PathValue");
+
+/* The settings of the policy in force at 0, and at 1 those of the policy
+ * being put in force, so policy_mkdir notes a scope made meanwhile in both. */
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, POLICY_RULES);
-	__type(key, struct path_key);
-	__type(value, struct path_rule);
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	/* A policy's settings. */
+	__array(values, struct {
+		__uint(type, BPF_MAP_TYPE_ARRAY);
+		__uint(max_entries, 1);
+		INNER_KV(__u32, struct policy_cfg);
+	});
+} policy SEC(".maps");
+
+/* Path rules by the low bit of their policy's generation. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	/* A policy's path rules. */
+	__array(values, struct {
+		__uint(type, BPF_MAP_TYPE_HASH);
+		__uint(max_entries, POLICY_RULES);
+		__uint(map_flags, BPF_F_NO_PREALLOC);
+		INNER_KV(struct path_key, struct path_rule);
+	});
 } policy_paths SEC(".maps");
 
 /* A network rule's port ranges, each with its action and rule, checked in
@@ -641,23 +678,21 @@ struct net_rule {
 	struct port_range ranges[NET_RANGES];
 };
 
-struct {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, POLICY_RULES);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__type(key, struct net_key);
-	__type(value, struct net_rule);
-} policy_nets SEC(".maps");
+_Static_assert(sizeof(struct net_rule) == 136, "net_rule differs from NetValue");
 
-/* The scope cgroup's id, 0 until it exists. Written by the observer when the
- * scope exists as a policy arrives, and by policy_mkdir when it is made, or
- * made again, later. Apart from the policy, so neither overwrites the other's. */
+/* Network rules by the low bit of their policy's generation. */
 struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 2);
 	__type(key, __u32);
-	__type(value, __u64);
-} policy_scope SEC(".maps");
+	/* A policy's network rules. */
+	__array(values, struct {
+		__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+		__uint(max_entries, POLICY_RULES);
+		__uint(map_flags, BPF_F_NO_PREALLOC);
+		INNER_KV(struct net_key, struct net_rule);
+	});
+} policy_nets SEC(".maps");
 
 /* Room to resolve a path into, before it is matched. */
 struct long_path {
@@ -729,17 +764,66 @@ static __always_inline void policy_release(__u32 *busy)
 	__sync_fetch_and_and(busy, 0);
 }
 
-static __always_inline struct policy_cfg *policy_in_scope(void)
+/* The settings at index i of `policy`: 0 for the policy in force, 1 for the
+ * one being put in force. */
+static __always_inline struct policy_cfg *policy_at(__u32 i)
 {
 	__u32 zero = 0;
-	struct policy_cfg *c = bpf_map_lookup_elem(&policy, &zero);
-	__u64 *scope = bpf_map_lookup_elem(&policy_scope, &zero);
+	void *m = bpf_map_lookup_elem(&policy, &i);
 
-	if (!c || !scope || !c->active || !*scope)
+	return m ? bpf_map_lookup_elem(m, &zero) : 0;
+}
+
+/* Whether c checks target for the current process. */
+static __always_inline int policy_wants(struct policy_cfg *c, __u8 target)
+{
+	__u64 scope = *(volatile __u64 *)&c->scope_id;
+
+	if (!c->active || !scope)
 		return 0;
-	if (bpf_get_current_ancestor_cgroup_id(c->scope_level) != *scope)
+	if (bpf_get_current_ancestor_cgroup_id(c->scope_level) != scope)
 		return 0;
-	return c;
+	if (c->default_deny)
+		return 1;
+	return target == TGT_CONNECT ? c->net_rules : c->path_targets & (1 << target);
+}
+
+/* The policy in force when it checks target for the current process, or 0. */
+static __always_inline struct policy_cfg *policy_for(__u8 target)
+{
+	struct policy_cfg *c = policy_at(0);
+
+	return c && policy_wants(c, target) ? c : 0;
+}
+
+/* The rules of c from outer, policy_paths or policy_nets, into *rules, while
+ * holding busy. Returns c, or the policy swapped in since if it still checks
+ * target, or 0. The settings are read again after the rules, behind a full
+ * barrier: unchanged, the rules are theirs. Two swaps during one check skip it,
+ * counted as a lost record. */
+static __always_inline struct policy_cfg *policy_rules(struct policy_cfg *c, void *outer,
+						       void **rules, __u32 *busy, __u8 target)
+{
+	for (int i = 0; i < 2; i++) {
+		__u64 gen = c->generation;
+		__u32 slot = gen & 1;
+		struct policy_cfg *now;
+
+		*rules = bpf_map_lookup_elem(outer, &slot);
+		/* Fully ordered, so the rules are read before the settings
+		 * again. busy is ours and stays 1. */
+		__sync_val_compare_and_swap(busy, 1, 1);
+		now = policy_at(0);
+		if (!now)
+			return 0;
+		if (now->generation == gen)
+			return *rules ? c : 0;
+		if (!policy_wants(now, target))
+			return 0;
+		c = now;
+	}
+	count_drop();
+	return 0;
 }
 
 /* Reports a verdict, at most once a dedup window per process, rule and object. */
@@ -868,9 +952,10 @@ static long cmp_word(__u64 step, struct path_cmp *c)
 }
 
 /* The rule found for key k, when its path is the first k.len bytes of path. */
-static __always_inline struct rule_val *rule_for(struct path_key *k, const char *path)
+static __always_inline struct rule_val *rule_for(void *paths, struct path_key *k,
+						 const char *path)
 {
-	struct path_rule *found = bpf_map_lookup_elem(&policy_paths, k);
+	struct path_rule *found = bpf_map_lookup_elem(paths, k);
 	struct path_cmp c = {};
 
 	if (!found || found->len != k->len)
@@ -882,13 +967,14 @@ static __always_inline struct rule_val *rule_for(struct path_key *k, const char 
 	return c.differ ? 0 : &found->v;
 }
 
-/* The longest rule matching path, n bytes with its NUL: the whole path, or a
+/* The longest rule in paths matching path, n bytes with its NUL: the whole path, or a
  * prefix of one of the policy's prefix lengths ending in '/', longest first.
  * A path no rule's length fits is not hashed at all. Otherwise it is hashed up
  * to the longest length that could match, once, and looked up only at those
  * lengths. Returns the rule, or 0. */
-static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 target,
-						   const char *path, long n, long whole_n)
+static __always_inline struct rule_val *match_path(struct policy_cfg *c, void *paths,
+						   __u8 target, const char *path, long n,
+						   long whole_n)
 {
 	struct path_key k = { .target = target };
 	struct hash_walk w = { .path = path };
@@ -931,7 +1017,7 @@ static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 ta
 		k.exact = 1;
 		k.len = len;
 		k.hash = prefix_hash(hs, path, len);
-		v = rule_for(&k, path);
+		v = rule_for(paths, &k, path);
 		if (v)
 			return v;
 	}
@@ -945,7 +1031,7 @@ static __always_inline struct rule_val *match_path(struct policy_cfg *c, __u8 ta
 			continue;
 		k.len = l;
 		k.hash = prefix_hash(hs, path, l);
-		v = rule_for(&k, path);
+		v = rule_for(paths, &k, path);
 		if (v)
 			return v;
 	}
@@ -959,8 +1045,9 @@ static __always_inline struct ev_verdict *verdict_scratch(void)
 	return bpf_map_lookup_elem(&policy_scratch, &zero);
 }
 
-/* Checks f against c, holding the policy buffers. */
-static __always_inline int check_file_held(struct policy_cfg *c, __u8 target, struct file *f)
+/* Checks f against c and its rules in paths, holding the policy buffers. */
+static __always_inline int check_file_held(struct policy_cfg *c, void *paths, __u8 target,
+					   struct file *f)
 {
 	struct rule_val *r = 0;
 	struct ev_verdict *e;
@@ -977,7 +1064,7 @@ static __always_inline int check_file_held(struct policy_cfg *c, __u8 target, st
 	if (n >= 2 && n <= LONG_PATH) {
 		/* Rules match within the first PATH_LEN - 1 bytes. A longer path
 		 * still starts with any prefix rule it falls under. */
-		r = match_path(c, target, p->buf, n > PATH_LEN ? PATH_LEN : n, n);
+		r = match_path(c, paths, target, p->buf, n > PATH_LEN ? PATH_LEN : n, n);
 		action = r ? r->action : (c->default_deny ? ACT_DENY : ACT_ALLOW);
 		rule = r ? r->rule : DEFAULT_RULE;
 	} else {
@@ -1011,18 +1098,22 @@ static __always_inline int check_file_held(struct policy_cfg *c, __u8 target, st
 
 static __always_inline int check_file(__u8 target, struct file *f)
 {
-	struct policy_cfg *c = policy_in_scope();
+	struct policy_cfg *c;
+	void *paths = 0;
 	__u32 *held;
-	int verdict;
+	int verdict = 0;
 
-	if (stage == STAGE_ATTACH || !c)
+	if (stage == STAGE_ATTACH)
 		return 0;
-	if (!(c->path_targets & (1 << target)) && !c->default_deny)
+	c = policy_for(target);
+	if (!c)
 		return 0;
 	held = policy_hold();
 	if (!held)
 		return 0;
-	verdict = check_file_held(c, target, f);
+	c = policy_rules(c, &policy_paths, &paths, held, target);
+	if (c && paths)
+		verdict = check_file_held(c, paths, target, f);
 	policy_release(held);
 	return verdict;
 }
@@ -1081,10 +1172,10 @@ static __always_inline void port_rule(struct net_rule *r, __u16 port, __u8 *acti
 	}
 }
 
-/* Checks a connect to address, of family, against c, holding the policy
- * buffers. */
-static __always_inline int check_connect_held(struct policy_cfg *c, __u16 family, void *address,
-					      int addrlen)
+/* Checks a connect to address, of family, against c and its rules in nets,
+ * holding the policy buffers. */
+static __always_inline int check_connect_held(struct policy_cfg *c, void *nets, __u16 family,
+					      void *address, int addrlen)
 {
 	struct net_key k = {};
 	struct ev_verdict *e;
@@ -1129,10 +1220,10 @@ static __always_inline int check_connect_held(struct policy_cfg *c, __u16 family
 
 		v4.data[0] = 4;
 		__builtin_memcpy(v4.data + 1, e->addr + 12, 4);
-		port_rule(bpf_map_lookup_elem(&policy_nets, &v4), e->port, &action, &rule);
+		port_rule(bpf_map_lookup_elem(nets, &v4), e->port, &action, &rule);
 	}
 	if (rule == DEFAULT_RULE)
-		port_rule(bpf_map_lookup_elem(&policy_nets, &k), e->port, &action, &rule);
+		port_rule(bpf_map_lookup_elem(nets, &k), e->port, &action, &rule);
 	fill_hdr(&e->hdr, EV_VERDICT, 0);
 	e->target = TGT_CONNECT;
 	e->family = family;
@@ -1151,50 +1242,63 @@ int policy_connect(__u64 *ctx)
 	int addrlen = (int)ctx[2];
 	int verdict = (int)ctx[3];
 	struct policy_cfg *c;
+	void *nets = 0;
 	__u16 family = 0;
 	__u32 *held;
 
-	if (verdict)
+	if (verdict || stage == STAGE_ATTACH)
 		return verdict;
-	c = policy_in_scope();
-	if (stage == STAGE_ATTACH || !c || (!c->net_rules && !c->default_deny))
+	c = policy_for(TGT_CONNECT);
+	if (!c)
 		return 0;
 	if (addrlen < (int)sizeof(family) || bpf_probe_read_kernel(&family, sizeof(family), address))
 		return 0;
 	held = policy_hold();
 	if (!held)
 		return 0;
-	verdict = check_connect_held(c, family, address, addrlen);
+	c = policy_rules(c, &policy_nets, &nets, held, TGT_CONNECT);
+	if (c && nets)
+		verdict = check_connect_held(c, nets, family, address, addrlen);
 	policy_release(held);
 	return verdict;
 }
 
-/* Notes the scope's id whenever it is created, before any process can enter
- * it: after the policy arrived, or again after it was removed. */
-SEC("tp_btf/cgroup_mkdir")
-int policy_mkdir(__u64 *ctx)
+/* Notes the scope's id in c when cg, at path, is c's scope. */
+static __always_inline void note_scope(struct policy_cfg *c, struct cgroup *cg, const char *path)
 {
-	struct cgroup *cg = (void *)ctx[0];
-	const char *path = (void *)ctx[1];
-	__u32 zero = 0;
-	struct policy_cfg *c = bpf_map_lookup_elem(&policy, &zero);
-	__u64 *scope = bpf_map_lookup_elem(&policy_scope, &zero);
 	/* On the stack: a preempted check may hold the policy buffers. */
 	char seen[POLICY_SCOPE_LEN];
 	long n;
 
 	/* Also when the scope is made again: its id is new. */
-	if (!c || !scope || cg->level != (int)c->scope_level)
-		return 0;
+	if (cg->level != (int)c->scope_level)
+		return;
 	n = bpf_probe_read_kernel_str(seen, POLICY_SCOPE_LEN, path);
 	if (n != (long)c->scope_len + 1)
-		return 0;
+		return;
 	for (int i = 0; i < POLICY_SCOPE_LEN; i++) {
 		if (i >= (int)c->scope_len)
 			break;
 		if (seen[i] != c->scope[i])
-			return 0;
+			return;
 	}
-	*scope = cg->kn->id;
+	*(volatile __u64 *)&c->scope_id = cg->kn->id;
+}
+
+/* Notes the scope's id whenever it is created, before any process can enter
+ * it: in the policy in force, and in the one being put in force, which the
+ * observer may have looked for its scope in too early. */
+SEC("tp_btf/cgroup_mkdir")
+int policy_mkdir(__u64 *ctx)
+{
+	struct cgroup *cg = (void *)ctx[0];
+	const char *path = (void *)ctx[1];
+	struct policy_cfg *c = policy_at(0), *next = policy_at(1);
+
+	/* Both may be the same settings, noted twice. */
+	if (c)
+		note_scope(c, cg, path);
+	if (next)
+		note_scope(next, cg, path);
 	return 0;
 }

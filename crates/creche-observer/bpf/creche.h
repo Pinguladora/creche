@@ -18,6 +18,7 @@
 #define __always_inline inline __attribute__((always_inline))
 #define __uint(name, val) int(*name)[val]
 #define __type(name, val) typeof(val) *name
+#define __array(name, val) typeof(val) *name[]
 #define CO_RE __attribute__((preserve_access_index))
 
 /* Helpers, by id from the UAPI enum bpf_func_id. */
