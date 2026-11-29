@@ -206,13 +206,15 @@ impl Probes {
     /// Puts `compiled` in force, the policy programs attached only while it has
     /// something to check. `cgroup_root` is where the scope is looked up.
     ///
-    /// The policy in force is replaced whole: every check sees either it or
-    /// `compiled`, never a mix or neither.
+    /// The policy in force is replaced whole: a check sees either it or
+    /// `compiled`, never a mix. A check during which two policies are put in
+    /// force is skipped, counted as a lost record.
     ///
     /// # Errors
     ///
-    /// When the policy programs are not loaded, or a map or attach fails. The
-    /// policy in force then stays.
+    /// When the policy programs are not loaded, a map or attach fails, or the
+    /// scope is made again on each of three tries. The policy in force then
+    /// stays, with its programs.
     pub fn apply(&mut self, compiled: &Compiled, cgroup_root: &Path) -> Result<()> {
         let Self { ebpf, policy, .. } = self;
         let p = policy
@@ -241,35 +243,15 @@ impl Probes {
         }
         p.paths.set(slot, &paths, 0)?;
         p.nets.set(slot, &nets, 0)?;
-        p.attach(ebpf, compiled.hooks())?;
-        // The scope's id goes into the settings before policy_mkdir can see
-        // them at index 1, and policy_mkdir notes any made after. A scope made
-        // in between shows as a new id when looked up again: then new
-        // settings, with it. A scope removed keeps its id, which no process
-        // can have any more.
-        let scope = config
-            .scope
-            .get(..config.scope_len as usize)
-            .unwrap_or_default();
-        let dir = cgroup_root.join(
-            std::str::from_utf8(scope)
-                .unwrap_or_default()
-                .trim_start_matches('/'),
-        );
-        let id = || fs::metadata(&dir).map_or(0, |m| m.ino());
-        config.scope_id = id();
-        let mut tries = 0;
-        let next = loop {
-            let next = settings(&config)?;
-            p.config.set(1, &next, 0)?;
-            let now = id();
-            tries += 1;
-            if now == 0 || now == config.scope_id || tries == 3 {
-                break next;
-            }
-            config.scope_id = now;
-        };
-        p.config.set(0, &next, 0)?;
+        // Programs attached for this policy go again if it is not put in force.
+        let attached = p.attached();
+        let swapped = p
+            .attach(ebpf, compiled.hooks())
+            .and_then(|()| publish(p, config, cgroup_root));
+        if swapped.is_err() {
+            p.restore(attached);
+            return swapped;
+        }
         p.generation = generation;
         p.detach(compiled.hooks());
         Ok(())
@@ -368,6 +350,25 @@ impl PolicyProbes {
         Ok(())
     }
 
+    /// Which policy programs are attached: the [`POLICY_LSM`] ones, then
+    /// `policy_mkdir`.
+    fn attached(&self) -> [bool; 4] {
+        let [exec, open, connect] = self.hooks.each_ref().map(Option::is_some);
+        [exec, open, connect, self.mkdir.is_some()]
+    }
+
+    /// Detaches the policy programs attached since `attached` was taken.
+    fn restore(&mut self, attached: [bool; 4]) {
+        for (link, was) in self.hooks.iter_mut().zip(attached) {
+            if !was {
+                *link = None;
+            }
+        }
+        if !attached[3] {
+            self.mkdir = None;
+        }
+    }
+
     /// Detaches the policy programs `needed` says the policy in force does not
     /// check, so an action no rule or default applies to costs nothing.
     fn detach(&mut self, needed: [bool; 3]) {
@@ -377,6 +378,41 @@ impl PolicyProbes {
             }
         }
     }
+}
+
+/// Puts `config` in force, its rules already in their slot: at index 1 of
+/// `policy` with the scope's id, then at 0.
+///
+/// The scope's id goes into the settings before `policy_mkdir` can see them at
+/// 1, and `policy_mkdir` notes any made after. A scope made in between shows as
+/// a new id when looked up again: then new settings, with it. A scope removed
+/// keeps its id, which no process can have any more.
+fn publish(p: &mut PolicyProbes, mut config: Config, cgroup_root: &Path) -> Result<()> {
+    let scope = config
+        .scope
+        .get(..config.scope_len as usize)
+        .unwrap_or_default();
+    let dir = cgroup_root.join(
+        std::str::from_utf8(scope)
+            .unwrap_or_default()
+            .trim_start_matches('/'),
+    );
+    let id = || fs::metadata(&dir).map_or(0, |m| m.ino());
+    config.scope_id = id();
+    for _ in 0..3 {
+        let next = settings(&config)?;
+        p.config.set(1, &next, 0)?;
+        let now = id();
+        if now == 0 || now == config.scope_id {
+            p.config.set(0, &next, 0)?;
+            return Ok(());
+        }
+        config.scope_id = now;
+    }
+    Err(anyhow!(
+        "the scope {} was made again on each of three tries",
+        dir.display()
+    ))
 }
 
 /// A new settings map holding `config`.

@@ -625,17 +625,14 @@ struct path_rule {
 	char path[PATH_LEN];
 };
 
+/* An inner map's key and value, by size. Older clang emits a struct reached
+ * only through an inner map definition as a forward declaration, which has no
+ * size, so the loader could not read one from __type. */
+#define INNER_KV(k, v) __uint(key_size, sizeof(k)); __uint(value_size, sizeof(v))
+
 _Static_assert(sizeof(struct policy_cfg) == 384, "policy_cfg differs from Config");
 _Static_assert(sizeof(struct path_key) == 16, "path_key differs from PathKey");
 _Static_assert(sizeof(struct path_rule) == 272, "path_rule differs from PathValue");
-
-/* A policy's settings. */
-struct policy_cfg_map {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct policy_cfg);
-};
 
 /* The settings of the policy in force at 0, and at 1 those of the policy
  * being put in force, so policy_mkdir notes a scope made meanwhile in both. */
@@ -643,24 +640,26 @@ struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
 	__uint(max_entries, 2);
 	__type(key, __u32);
-	__array(values, struct policy_cfg_map);
+	/* A policy's settings. */
+	__array(values, struct {
+		__uint(type, BPF_MAP_TYPE_ARRAY);
+		__uint(max_entries, 1);
+		INNER_KV(__u32, struct policy_cfg);
+	});
 } policy SEC(".maps");
-
-/* A policy's path rules. */
-struct policy_paths_map {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, POLICY_RULES);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__type(key, struct path_key);
-	__type(value, struct path_rule);
-};
 
 /* Path rules by the low bit of their policy's generation. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
 	__uint(max_entries, 2);
 	__type(key, __u32);
-	__array(values, struct policy_paths_map);
+	/* A policy's path rules. */
+	__array(values, struct {
+		__uint(type, BPF_MAP_TYPE_HASH);
+		__uint(max_entries, POLICY_RULES);
+		__uint(map_flags, BPF_F_NO_PREALLOC);
+		INNER_KV(struct path_key, struct path_rule);
+	});
 } policy_paths SEC(".maps");
 
 /* A network rule's port ranges, each with its action and rule, checked in
@@ -681,21 +680,18 @@ struct net_rule {
 
 _Static_assert(sizeof(struct net_rule) == 136, "net_rule differs from NetValue");
 
-/* A policy's network rules. */
-struct policy_nets_map {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, POLICY_RULES);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__type(key, struct net_key);
-	__type(value, struct net_rule);
-};
-
 /* Network rules by the low bit of their policy's generation. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
 	__uint(max_entries, 2);
 	__type(key, __u32);
-	__array(values, struct policy_nets_map);
+	/* A policy's network rules. */
+	__array(values, struct {
+		__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+		__uint(max_entries, POLICY_RULES);
+		__uint(map_flags, BPF_F_NO_PREALLOC);
+		INNER_KV(struct net_key, struct net_rule);
+	});
 } policy_nets SEC(".maps");
 
 /* Room to resolve a path into, before it is matched. */

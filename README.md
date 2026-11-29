@@ -223,7 +223,9 @@ the pipelines they already feed.
   Only root or the sink's user may be able to write DIR or a policy file, or
   it is not read. Unknown keys, enforce mode (until the observer can enforce)
   and prefix rules of more than 32 different lengths are refused. The observer
-  puts each policy in force whole: a check sees the old one or the new one.
+  puts each policy in force whole: a check sees the old one or the new one. A
+  check during which two policies are put in force is skipped and counted as a
+  lost record.
   The observer confirms each policy in a `creche.policy.applied` line with its
   SHA-256 digest. `creche.policy.sent` says whether the digest is one of the
   last policies the sink sent on that connection. It is only in live JSON from a
