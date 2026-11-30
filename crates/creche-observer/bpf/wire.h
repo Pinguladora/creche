@@ -10,6 +10,7 @@
 #define PATH_LEN 256
 #define ARGS_LEN 512
 #define CGROUP_LEN 96
+#define DNS_LEN 272
 
 enum ev_kind {
 	EV_EXEC = 1,
@@ -19,6 +20,7 @@ enum ev_kind {
 	EV_OPEN_WRITE = 5,
 	EV_TASK = 6,
 	EV_VERDICT = 7,
+	EV_UDP_SEND = 8,
 };
 
 struct ev_hdr {
@@ -59,6 +61,18 @@ struct ev_connect {
 	__u16 dport;
 	__u8 daddr[16];
 	__u32 reserved;
+};
+
+/* For port 53, the start of the datagram follows. Sent truncated to the used
+ * part of payload. */
+struct ev_udp_send {
+	struct ev_hdr hdr;
+	__u16 family;
+	__u16 dport;
+	__u8 daddr[16];
+	__u16 payload_len;
+	__u16 reserved;
+	__u8 payload[DNS_LEN];
 };
 
 /* Sent truncated to the used part of path. */

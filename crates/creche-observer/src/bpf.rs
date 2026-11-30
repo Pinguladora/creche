@@ -41,6 +41,13 @@ const FENTRIES: [(&str, &str); 2] = [
     ("on_open", "security_file_open"),
 ];
 
+/// UDP send hooks (ADR 0022): program name and the function it attaches to,
+/// where IPv4 and IPv6 datagrams go out.
+const UDP_FENTRIES: [(&str, &str); 2] = [
+    ("on_udp_send", "ip_send_skb"),
+    ("on_udp6_send", "ip6_send_skb"),
+];
+
 /// Policy hooks (ADR 0021): program name and LSM hook.
 const POLICY_LSM: [(&str, &str); 3] = [
     ("policy_exec", "bprm_check_security"),
@@ -169,6 +176,22 @@ impl Probes {
                     "creche-observer: {name} unavailable ({e:#}), reporting process events only"
                 );
                 process_only = true;
+            }
+        }
+
+        // Each on its own: a kernel without IPv6 has no ip6_send_skb.
+        for (name, function) in UDP_FENTRIES {
+            let attached = program(&mut ebpf, name)
+                .and_then(|p| Ok(<&mut FEntry>::try_from(p)?))
+                .and_then(|prog| {
+                    prog.load(function, &btf)?;
+                    prog.attach()?;
+                    Ok(())
+                });
+            if let Err(e) = attached {
+                eprintln!(
+                    "creche-observer: {name} unavailable ({e:#}), not reporting its UDP sends"
+                );
             }
         }
 
@@ -471,6 +494,7 @@ mod tests {
         for name in TRACEPOINTS
             .iter()
             .chain(&FENTRIES)
+            .chain(&UDP_FENTRIES)
             .map(|(name, _)| *name)
             .chain(["guard_connect", POLICY_MKDIR.0])
             .chain(POLICY_LSM.iter().map(|(name, _)| *name))
@@ -481,6 +505,7 @@ mod tests {
             "events",
             "drops",
             "scratch_map",
+            "scratch_busy",
             "dedup",
             "sent",
             "epoch",
@@ -493,6 +518,10 @@ mod tests {
             "policy_busy",
             "path_hashes",
             "path_buf",
+            "udp_seen",
+            "udp_buf",
+            "dns_seen",
+            "dns_buf",
         ] {
             assert!(object.maps.contains_key(map), "missing map {map}");
         }

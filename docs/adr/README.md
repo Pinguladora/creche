@@ -35,6 +35,7 @@ and other documents are welcome.
 | [0019 The host judges the observer's guard claim](0019-host-judges-the-guard-claim.md) | Accepted |
 | [0020 A stream that does not open with a hello is not the observer](0020-streams-open-with-a-hello.md) | Accepted |
 | [0021 Enforce policy in the guest with BPF LSM, policy from the host](0021-enforce-in-the-guest.md) | Proposed |
+| [0022 UDP egress at send, DNS names read on the host](0022-udp-egress-and-dns-names.md) | Proposed |
 
 ## Writing a record
 

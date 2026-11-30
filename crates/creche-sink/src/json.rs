@@ -1,10 +1,12 @@
 //! Rendering records as JSON lines.
 
 use std::io::Write as _;
+use std::net::IpAddr;
 
 use creche_wire::policy::{Matched, Outcome, Refusal, Target, Verdict};
 use creche_wire::{Body, HelloFlags, Kind, Labels, Record};
 
+use crate::dns;
 use crate::k8s::{Pod, Unresolved};
 use crate::tasks::TaskInfo;
 
@@ -279,17 +281,23 @@ pub fn render_judged(
             }
         }
         Body::Exit { code } => line.int(key!("process.exit.code"), code),
-        Body::Connect { addr, port } => {
-            match addr {
-                Some(addr) => {
-                    line.display(key!("destination.address"), addr);
-                    let family = if addr.is_ipv4() { "ipv4" } else { "ipv6" };
-                    line.str(key!("network.type"), family);
+        Body::Connect { addr, port } => destination(&mut line, addr, port, "tcp"),
+        Body::UdpSend {
+            addr,
+            port,
+            payload,
+        } => {
+            destination(&mut line, addr, port, "udp");
+            // No bytes (a query in spliced pages) is unparsed too.
+            if port == DNS_PORT {
+                match dns::question(payload) {
+                    Some(q) => {
+                        line.str(key!("dns.question.name"), &q.name());
+                        line.str(key!("creche.dns.question.type"), &q.type_name());
+                    }
+                    None => line.raw(key!("creche.dns.unparsed"), "true"),
                 }
-                None => line.raw(key!("destination.address"), "null"),
             }
-            line.num(key!("destination.port"), port);
-            line.str(key!("network.transport"), "tcp");
         }
         Body::OpenWrite { path } => line.bytes(key!("file.path"), path),
         Body::Hello { version, flags } => hello_fields(&mut line, version, flags, judged),
@@ -397,12 +405,30 @@ fn verdict_fields(line: &mut Line<'_>, v: &Verdict<'_>) {
     }
 }
 
+/// The port DNS queries go to.
+const DNS_PORT: u16 = 53;
+
+/// The destination fields of a connect or send.
+fn destination(line: &mut Line<'_>, addr: Option<IpAddr>, port: u16, transport: &str) {
+    match addr {
+        Some(addr) => {
+            line.display(key!("destination.address"), addr);
+            let family = if addr.is_ipv4() { "ipv4" } else { "ipv6" };
+            line.str(key!("network.type"), family);
+        }
+        None => line.raw(key!("destination.address"), "null"),
+    }
+    line.num(key!("destination.port"), port);
+    line.str(key!("network.transport"), transport);
+}
+
 fn event_name(code: u16) -> &'static str {
     match Kind::from_code(code) {
         Some(Kind::Exec) => "creche.process.exec",
         Some(Kind::Fork) => "creche.process.fork",
         Some(Kind::Exit) => "creche.process.exit",
         Some(Kind::Connect) => "creche.network.connect",
+        Some(Kind::UdpSend) => "creche.network.send",
         Some(Kind::OpenWrite) => "creche.file.open_write",
         Some(Kind::Task) => "creche.process.context",
         Some(Kind::Hello) => "creche.observer.hello",
@@ -589,7 +615,7 @@ fn push_u64(out: &mut Vec<u8>, mut n: u64) {
 mod tests {
     use super::*;
     use creche_wire::{Context, Header, HeartbeatRecord};
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     fn header(kind: Kind) -> Header {
         Header {
@@ -762,6 +788,72 @@ mod tests {
         );
         assert_eq!(v.get("destination.address"), Some(&serde_json::Value::Null));
         assert!(v.get("network.type").is_none());
+    }
+
+    #[test]
+    fn udp_sends_name_the_destination_and_a_dns_question() {
+        let resolver = Some(IpAddr::V4(Ipv4Addr::new(10, 43, 0, 10)));
+        let mut query = vec![0xab, 0xcd, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x04data\x07example\x03com\x00\x00\x10\x00\x01");
+        let v = rendered(
+            Kind::UdpSend,
+            Body::UdpSend {
+                addr: resolver,
+                port: 53,
+                payload: &query,
+            },
+        );
+        assert_eq!(
+            (
+                v["event.name"].as_str(),
+                v["destination.address"].as_str(),
+                v["destination.port"].as_u64(),
+                v["network.transport"].as_str(),
+                v["dns.question.name"].as_str(),
+                v["creche.dns.question.type"].as_str(),
+            ),
+            (
+                Some("creche.network.send"),
+                Some("10.43.0.10"),
+                Some(53),
+                Some("udp"),
+                Some("data.example.com"),
+                Some("TXT")
+            )
+        );
+        assert!(v.get("creche.dns.unparsed").is_none());
+        // Bytes that are not a plain query: the send stays, with no name.
+        let v = rendered(
+            Kind::UdpSend,
+            Body::UdpSend {
+                addr: resolver,
+                port: 53,
+                payload: b"not a query",
+            },
+        );
+        assert_eq!(v["creche.dns.unparsed"], true);
+        assert!(v.get("dns.question.name").is_none());
+        // Port 53 with no bytes read is unparsed as well.
+        let v = rendered(
+            Kind::UdpSend,
+            Body::UdpSend {
+                addr: resolver,
+                port: 53,
+                payload: &[],
+            },
+        );
+        assert_eq!(v["creche.dns.unparsed"], true);
+        // Other ports carry no DNS fields.
+        let v = rendered(
+            Kind::UdpSend,
+            Body::UdpSend {
+                addr: resolver,
+                port: 443,
+                payload: &query,
+            },
+        );
+        assert!(v.get("dns.question.name").is_none());
+        assert!(v.get("creche.dns.unparsed").is_none());
     }
 
     #[test]

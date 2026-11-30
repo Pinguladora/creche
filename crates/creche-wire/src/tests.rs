@@ -43,6 +43,7 @@ fn kind_codes_round_trip() {
         Kind::Connect,
         Kind::OpenWrite,
         Kind::Task,
+        Kind::UdpSend,
         Kind::Hello,
         Kind::Heartbeat,
         Kind::Cgroup,
@@ -55,7 +56,7 @@ fn kind_codes_round_trip() {
         assert_eq!(Kind::from_code(kind.code()), Some(kind));
     }
     assert_eq!(Kind::from_code(0), None);
-    assert_eq!(Kind::from_code(8), None);
+    assert_eq!(Kind::from_code(9), None);
 }
 
 /// The context the test task and exec records carry.
@@ -369,6 +370,81 @@ fn connect_ipv4_ipv6_and_other_families() {
             port: 9
         }
     );
+}
+
+fn udp_send(family: u16, daddr: [u8; 16], port: u16, payload: &[u8]) -> Vec<u8> {
+    let at = offset_of!(UdpSendRecord, payload);
+    let len = u16::try_from(payload.len()).unwrap();
+    record(
+        Kind::UdpSend,
+        at + payload.len(),
+        &[
+            (offset_of!(UdpSendRecord, family), &family.to_ne_bytes()),
+            (offset_of!(UdpSendRecord, dport), &port.to_ne_bytes()),
+            (offset_of!(UdpSendRecord, daddr), &daddr),
+            (offset_of!(UdpSendRecord, payload_len), &len.to_ne_bytes()),
+            (at, payload),
+        ],
+    )
+}
+
+#[test]
+fn udp_sends_carry_their_destination_and_payload() {
+    let mut v4 = [0; 16];
+    v4[..4].copy_from_slice(&[10, 43, 0, 10]);
+    assert_eq!(
+        decode_one(&udp_send(AF_INET, v4, 53, b"query")).body,
+        Body::UdpSend {
+            addr: Some(IpAddr::V4(Ipv4Addr::new(10, 43, 0, 10))),
+            port: 53,
+            payload: b"query",
+        }
+    );
+    let v6 = Ipv6Addr::LOCALHOST.octets();
+    assert_eq!(
+        decode_one(&udp_send(AF_INET6, v6, 443, b"")).body,
+        Body::UdpSend {
+            addr: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            port: 443,
+            payload: b"",
+        }
+    );
+    // The longest payload decodes, one more byte does not.
+    let full = [7; DNS_LEN];
+    assert!(matches!(
+        decode_one(&udp_send(AF_INET, v4, 53, &full)).body,
+        Body::UdpSend { payload, .. } if payload.len() == DNS_LEN
+    ));
+    let over = [7; DNS_LEN + 1];
+    assert!(matches!(
+        decode(&udp_send(AF_INET, v4, 53, &over)),
+        Err(DecodeError::BadField {
+            kind: Kind::UdpSend,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_udp_send_whose_lengths_disagree_or_is_cut_short_is_refused() {
+    let mut rec = udp_send(AF_INET, [0; 16], 53, b"abcd");
+    let at = offset_of!(UdpSendRecord, payload_len);
+    rec[at..at + 2].copy_from_slice(&3_u16.to_ne_bytes());
+    assert!(matches!(
+        decode(&rec),
+        Err(DecodeError::BadField {
+            kind: Kind::UdpSend,
+            ..
+        })
+    ));
+    let short = record(Kind::UdpSend, offset_of!(UdpSendRecord, payload) - 1, &[]);
+    assert!(matches!(
+        decode(&short),
+        Err(DecodeError::Truncated {
+            kind: Kind::UdpSend,
+            ..
+        })
+    ));
 }
 
 #[test]
