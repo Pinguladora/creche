@@ -31,7 +31,7 @@ rust = { version = "1.100.0", mr_boxington = true, components = "clippy,rustfmt"
 "github:nextest-rs/nextest" = "cargo-nextest-0.9.150"
 cargo-deny = "0.22.0"
 cocogitto = "7.0.0"
-zizmor = "1.32.0"
+zizmor = "1.33.1"
 jactionlint = { version = "2.6.0", workflow = "release.yaml" }
 trivy = "0.76.2"
 "github:opengrep/opengrep" = "2.0.0"
