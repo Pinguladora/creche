@@ -34,7 +34,7 @@ cocogitto = "7.0.0"
 zizmor = "1.33.1"
 jactionlint = { version = "2.6.0", workflow = "release.yaml" }
 trivy = "0.76.2"
-"github:opengrep/opengrep" = "2.0.0"
+"github:opengrep/opengrep" = "2.1.0"
 
 [tasks.test]
 description = "Unit, property and doc tests, then again with debug assertions on a release build"
