@@ -24,7 +24,7 @@ task.source_freshness_hash_contents = true
 # local work and CI never does (it sets MISE_ENV=ci). A tool sits here when both
 # need it.
 [tools]
-mr-boxington = { version = "1.31.0", workflow = "release.yml@refs/heads/main" }
+mr-boxington = { version = "1.32.0", workflow = "release.yml@refs/heads/main" }
 # The guest observer ships as a static musl binary (the Kata guest image is not
 # guaranteed to have a compatible libc).
 rust = { version = "1.100.1", mr_boxington = true, components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl" }
@@ -33,7 +33,7 @@ cargo-deny = "0.22.2"
 cocogitto = "7.0.0"
 zizmor = "1.33.1"
 jactionlint = { version = "2.7.0", workflow = "release.yaml" }
-trivy = "0.76.2"
+trivy = "0.77.0"
 "github:opengrep/opengrep" = "2.1.0"
 
 [tasks.test]
