@@ -142,26 +142,26 @@ signer = "sigstore-oidc:https://github.com/jdx/jactionlint/.github/workflows/rel
 repository_ids = { repository = "1404951382" }
 
 [[tools.mr-boxington]]
-version = "1.32.0"
+version = "2.0.0"
 backend = "packslip:github.com/jdx/mr-boxington"
-specifiers = ["1.32.0"]
+specifiers = ["2.0.0"]
 unsupported_platforms = ["macos-x64"]
 
 [tools.mr-boxington."platforms.linux-x64"]
-checksum = "sha256:254231757fee31a03bb7a324ecea111cc1fd42e60416c33cfbf46ba56a4ffcf4"
-url = "https://github.com/jdx/mr-boxington/releases/download/v1.32.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:7253e9368702e348faa487b6b6a31ba5d523841b068c8e51c55f36e1107e5408"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.0.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 repository_ids = { repository = "1340721957" }
 
 [tools.mr-boxington."platforms.linux-x64-musl"]
-checksum = "sha256:2059df53825af2235946bb838b927b775e81a1268541e45edccce038020adfbc"
-url = "https://github.com/jdx/mr-boxington/releases/download/v1.32.0/mbx-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:4445aa0a35cb9e2eae79a7b825fc848838dba7fe23732699e6757087e1f99771"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.0.0/mbx-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 repository_ids = { repository = "1340721957" }
 
 [tools.mr-boxington."platforms.windows-x64"]
-checksum = "sha256:160057793539b429c4175c6f879defc763cf4725df08c5ccfabd03d238eb3d59"
-url = "https://github.com/jdx/mr-boxington/releases/download/v1.32.0/mbx-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:69c0285239d93fd4e1f82a4add972ad066511362aa8f3090922b8efbca59ff4d"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.0.0/mbx-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 repository_ids = { repository = "1340721957" }
 
