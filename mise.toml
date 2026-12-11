@@ -29,7 +29,7 @@ mr-boxington = { version = "1.32.0", workflow = "release.yml@refs/heads/main" }
 # guaranteed to have a compatible libc).
 rust = { version = "1.100.1", mr_boxington = true, components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl" }
 "github:nextest-rs/nextest" = "cargo-nextest-0.9.150"
-cargo-deny = "0.22.2"
+cargo-deny = "0.22.3"
 cocogitto = "7.0.0"
 zizmor = "1.33.1"
 jactionlint = { version = "2.7.0", workflow = "release.yaml" }
