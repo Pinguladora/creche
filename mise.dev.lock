@@ -107,32 +107,32 @@ url = "https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/car
 url_api = "https://api.github.com/repos/sourcefrog/cargo-mutants/releases/assets/436338014"
 
 [[tools.kingfisher]]
-version = "2.21.0"
+version = "2.22.0"
 backend = "github:mongodb/kingfisher"
-specifiers = ["2.21.0"]
+specifiers = ["2.22.0"]
 
 [tools.kingfisher."platforms.linux-x64"]
-checksum = "sha256:d77c200519152b43a1336094f03e3dd1a540765144fb712ca8318512d52502ed"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.21.0/kingfisher-linux-x64.tgz"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/845080448"
+checksum = "sha256:a2cbdddbff5d5e779ede609af477ddc517632f7cbc8dd9269b4bb4475f60e0f0"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-linux-x64.tgz"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848753711"
 provenance = "github-attestations"
 
 [tools.kingfisher."platforms.linux-x64-musl"]
-checksum = "sha256:d77c200519152b43a1336094f03e3dd1a540765144fb712ca8318512d52502ed"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.21.0/kingfisher-linux-x64.tgz"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/845080448"
+checksum = "sha256:a2cbdddbff5d5e779ede609af477ddc517632f7cbc8dd9269b4bb4475f60e0f0"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-linux-x64.tgz"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848753711"
 provenance = "github-attestations"
 
 [tools.kingfisher."platforms.macos-x64"]
-checksum = "sha256:534261e34bed32ffa21b32e687d533ece74f7e79b6502d55804815f5f379d566"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.21.0/kingfisher-darwin-x64.tgz"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/845081077"
+checksum = "sha256:1d02998b174f5433d38c1dad871aeca3ad1c94fdc28eae932d36a2609e60653e"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-darwin-x64.tgz"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848754265"
 provenance = "github-attestations"
 
 [tools.kingfisher."platforms.windows-x64"]
-checksum = "sha256:aa6ecd454bc884f1d9c8b1f3f45d89b607e6bd611d41710b7f6d184d4095f97a"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.21.0/kingfisher-windows-x64.zip"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/845080123"
+checksum = "sha256:e0a46b8971a265b0a1698cbcce00e1925ad72c051cf56cfef219670dbc4c4b09"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-windows-x64.zip"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848753518"
 provenance = "github-attestations"
 
 [[tools.pinact]]
