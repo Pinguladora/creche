@@ -3,28 +3,28 @@
 lockfile_version = 4
 
 [[tools."aqua:apple/pkl"]]
-version = "0.33.1"
+version = "0.33.2"
 backend = "aqua:apple/pkl"
-specifiers = ["0.33.1"]
+specifiers = ["0.33.2"]
 unsupported_platforms = ["macos-x64"]
 
 [tools."aqua:apple/pkl"."platforms.linux-x64"]
-checksum = "sha256:acbca9bb4f31139d09e295d03c9fb25f77edf5a74af4e772b56b32dc6dc17c44"
+checksum = "sha256:bbed52ae778a1b403a919e68587862149bdd4b6b6bbb869df4c92aa30bfb2dce"
 checksum_source = "mise-versions"
-url = "https://github.com/apple/pkl/releases/download/0.33.1/pkl-linux-amd64"
-url_api = "https://api.github.com/repos/apple/pkl/releases/assets/764390166"
+url = "https://github.com/apple/pkl/releases/download/0.33.2/pkl-linux-amd64"
+url_api = "https://api.github.com/repos/apple/pkl/releases/assets/897409251"
 
 [tools."aqua:apple/pkl"."platforms.linux-x64-musl"]
-checksum = "sha256:acbca9bb4f31139d09e295d03c9fb25f77edf5a74af4e772b56b32dc6dc17c44"
+checksum = "sha256:bbed52ae778a1b403a919e68587862149bdd4b6b6bbb869df4c92aa30bfb2dce"
 checksum_source = "mise-versions"
-url = "https://github.com/apple/pkl/releases/download/0.33.1/pkl-linux-amd64"
-url_api = "https://api.github.com/repos/apple/pkl/releases/assets/764390166"
+url = "https://github.com/apple/pkl/releases/download/0.33.2/pkl-linux-amd64"
+url_api = "https://api.github.com/repos/apple/pkl/releases/assets/897409251"
 
 [tools."aqua:apple/pkl"."platforms.windows-x64"]
-checksum = "sha256:b1da686befc4ce4d92fe81bd2892e7457a505328313380010c4791c7f68d7432"
+checksum = "sha256:42c85c346980a2646cedf14aea76c58a612432efdf371851eb9379ab06683779"
 checksum_source = "mise-versions"
-url = "https://github.com/apple/pkl/releases/download/0.33.1/pkl-windows-amd64.exe"
-url_api = "https://api.github.com/repos/apple/pkl/releases/assets/764390372"
+url = "https://github.com/apple/pkl/releases/download/0.33.2/pkl-windows-amd64.exe"
+url_api = "https://api.github.com/repos/apple/pkl/releases/assets/897409433"
 
 [[tools."aqua:jdx/hk"]]
 version = "2.17.0"
@@ -108,32 +108,32 @@ url = "https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/car
 url_api = "https://api.github.com/repos/sourcefrog/cargo-mutants/releases/assets/436338014"
 
 [[tools.kingfisher]]
-version = "2.22.0"
+version = "2.23.0"
 backend = "github:mongodb/kingfisher"
-specifiers = ["2.22.0"]
+specifiers = ["2.23.0"]
 
 [tools.kingfisher."platforms.linux-x64"]
-checksum = "sha256:a2cbdddbff5d5e779ede609af477ddc517632f7cbc8dd9269b4bb4475f60e0f0"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-linux-x64.tgz"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848753711"
+checksum = "sha256:88cdd642b62d5a324b05bbdf0f66826c59a8eb2e6054bf5b6c3fa5da32652e0e"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.23.0/kingfisher-linux-x64.tgz"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/897138304"
 provenance = "github-attestations"
 
 [tools.kingfisher."platforms.linux-x64-musl"]
-checksum = "sha256:a2cbdddbff5d5e779ede609af477ddc517632f7cbc8dd9269b4bb4475f60e0f0"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-linux-x64.tgz"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848753711"
+checksum = "sha256:88cdd642b62d5a324b05bbdf0f66826c59a8eb2e6054bf5b6c3fa5da32652e0e"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.23.0/kingfisher-linux-x64.tgz"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/897138304"
 provenance = "github-attestations"
 
 [tools.kingfisher."platforms.macos-x64"]
-checksum = "sha256:1d02998b174f5433d38c1dad871aeca3ad1c94fdc28eae932d36a2609e60653e"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-darwin-x64.tgz"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848754265"
+checksum = "sha256:6cf5b249f9c003032fc98a7e678bacfbd1589b1ad03c4ae017ea4814088aa451"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.23.0/kingfisher-darwin-x64.tgz"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/897139309"
 provenance = "github-attestations"
 
 [tools.kingfisher."platforms.windows-x64"]
-checksum = "sha256:e0a46b8971a265b0a1698cbcce00e1925ad72c051cf56cfef219670dbc4c4b09"
-url = "https://github.com/mongodb/kingfisher/releases/download/v2.22.0/kingfisher-windows-x64.zip"
-url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/848753518"
+checksum = "sha256:10035db3558653701487f4ef76eb5dd1dbe93a7d1ea29c14b8ae05960a502de6"
+url = "https://github.com/mongodb/kingfisher/releases/download/v2.23.0/kingfisher-windows-x64.zip"
+url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/897137984"
 provenance = "github-attestations"
 
 [[tools.pinact]]
