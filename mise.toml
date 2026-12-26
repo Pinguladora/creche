@@ -32,7 +32,7 @@ rust = { version = "1.100.1", mr_boxington = true, components = "clippy,rustfmt"
 cargo-deny = "0.22.3"
 cocogitto = "7.0.0"
 zizmor = "1.33.1"
-jactionlint = { version = "2.7.2", workflow = "release.yaml" }
+jactionlint = { version = "3.1.0", workflow = "release.yaml" }
 trivy = "0.77.0"
 "github:opengrep/opengrep" = "2.2.0"
 
